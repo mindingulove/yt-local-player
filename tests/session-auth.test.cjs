@@ -27,7 +27,7 @@ function client(respond, options = {}) {
   if (options.player) document.scripts.push({ textContent: `var ytInitialPlayerResponse = ${JSON.stringify(options.player)};` });
   const requests = [];
   const ctx = createContext({
-    document, crypto: webcrypto, TextEncoder,
+    document, crypto: webcrypto, TextEncoder, AbortSignal,
     location: { origin: options.origin || 'https://www.youtube.com' },
     navigator: { language: 'en-GB', userAgent: 'Safari' },
     fetch: async (url, init) => {

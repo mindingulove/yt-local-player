@@ -15,7 +15,7 @@ function getDecoder() {
   if (!pending) {
     const sources = Array.from(document.scripts, (script) => `${script.src || ''}\n${script.textContent}`);
     const id = sources.join('\n').match(/\/s\/player\/([a-zA-Z0-9_-]+)\//)?.[1];
-    pending = Player.create(undefined, (url, options) => fetch(url, { ...options, credentials: 'include' }), undefined, id)
+    pending = Player.create(undefined, (url, options) => fetch(url, { ...options, credentials: 'include', signal: AbortSignal.timeout(12000) }), undefined, id)
       .catch((error) => { pending = null; throw error; });
   }
   return pending;

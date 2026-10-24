@@ -76,13 +76,21 @@
   // Safari reports some googlevideo hiccups as "Load failed"; retry those.
   async function fetchRange(url, start, end, signal) {
     for (let attempt = 0; ; attempt++) {
+      const controller = new AbortController();
+      const cancel = () => controller.abort(signal.reason);
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener("abort", cancel, { once: true });
+      const timer = setTimeout(() => controller.abort(new DOMException("Stream request timed out", "TimeoutError")), 30000);
       try {
-        const res = await fetch(`${url}&range=${start}-${end}`, { signal, credentials: "omit" });
+        const res = await fetch(`${url}&range=${start}-${end}`, { signal: controller.signal, credentials: "omit" });
         if (!res.ok) throw new Error(`stream request failed (HTTP ${res.status})`);
         return new Uint8Array(await res.arrayBuffer());
       } catch (e) {
         if (e.name === "AbortError" || attempt >= 2) throw e;
         await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
       }
     }
   }

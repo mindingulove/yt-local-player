@@ -102,7 +102,7 @@ test('Safari uses the filtered HLS loader for multilingual Auto and retains posi
       await applyQuality(q);
     };
   })();`;
-  const context = vm.createContext({ URL, Hls, browser: {} });
+  const context = vm.createContext({ URL, Hls, browser: {}, setTimeout: () => 1, clearTimeout() {} });
   vm.runInContext(audioCode, context);
   vm.runInContext(code, context);
   await context.runQuality({ hls: 'https://media.invalid/master', audioTracks: tracks }, null);

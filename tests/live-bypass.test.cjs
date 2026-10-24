@@ -15,6 +15,7 @@ test('player API identifies active/upcoming broadcasts and allows archives', asy
   ]) {
     let requests = 0;
     const context = vm.createContext({
+      AbortSignal,
       document: { scripts: [{ textContent: '"VISITOR_DATA":"test"' }] },
       navigator: { language: 'en-US', userAgent: 'test' },
       fetch: async () => {

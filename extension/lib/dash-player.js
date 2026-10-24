@@ -80,6 +80,7 @@
             if (t > 1) await this.remove(0, t - 1);
             await this.append(data);
           }
+          this.player.jumpSmallGap();
         }
       } finally {
         this.busy = false;
@@ -99,15 +100,32 @@
     }
 
     async start() {
+      if (this.destroyed) throw new DOMException("Cancelled", "AbortError");
       const MS = window.MediaSource || window.ManagedMediaSource;
       if (!MS) throw new Error("MediaSource not available");
       this.ms = new MS();
       if (MS !== window.MediaSource) this.video.disableRemotePlayback = true;
-      this.video.src = URL.createObjectURL(this.ms);
-      await new Promise((r) => this.ms.addEventListener("sourceopen", r, { once: true }));
+      const opened = new Promise((resolve, reject) => {
+        const cleanup = () => {
+          this.ms.removeEventListener("sourceopen", ready);
+          this.abort.signal.removeEventListener("abort", cancelled);
+        };
+        const ready = () => { cleanup(); resolve(); };
+        const cancelled = () => { cleanup(); reject(new DOMException("Cancelled", "AbortError")); };
+        this.ms.addEventListener("sourceopen", ready, { once: true });
+        this.abort.signal.addEventListener("abort", cancelled, { once: true });
+      });
+      this.objectUrl = URL.createObjectURL(this.ms);
+      this.video.src = this.objectUrl;
+      this.video.load();
+      await opened;
       this.ms.duration = this.duration;
       await Promise.all(this.tracks.map((t) => t.init(this.ms)));
-      this.pump = () => this.tracks.forEach((t) => t.pump().catch((e) => this.fail(e)));
+      if (this.destroyed) return;
+      this.pump = () => {
+        this.jumpSmallGap();
+        this.tracks.forEach((t) => t.pump().catch((e) => this.fail(e)));
+      };
       this.video.addEventListener("seeking", this.pump);
       this.timer = setInterval(this.pump, 500);
       this.pump();
@@ -121,6 +139,21 @@
       }
     }
 
+    jumpSmallGap() {
+      const video = this.video;
+      if (this.destroyed || video.paused || video.seeking || video.ended) return;
+      // MP4 timestamps can begin one frame after zero. Safari can wait at
+      // 0:00 forever even with both tracks buffered; move into their overlap.
+      for (let i = 0; i < video.buffered.length; i++) {
+        const start = video.buffered.start(i);
+        if (video.currentTime >= start && video.currentTime < video.buffered.end(i)) return;
+        if (start > video.currentTime && start - video.currentTime <= 0.25) {
+          video.currentTime = start + 0.001;
+          return;
+        }
+      }
+    }
+
     fail(e) {
       if (this.destroyed || e.name === "AbortError") return;
       this.onError?.(e);
@@ -131,6 +164,7 @@
       this.abort.abort();
       clearInterval(this.timer);
       this.video.removeEventListener("seeking", this.pump);
+      if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
     }
   }
 

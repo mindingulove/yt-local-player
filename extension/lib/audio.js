@@ -123,7 +123,7 @@
   async function loadHlsPlaylist(info) {
     if (!info.hls) return;
     info.hlsPlaylistPromise ||= (async () => {
-      const response = await fetch(info.hls, { credentials: "omit" });
+      const response = await fetch(info.hls, { credentials: "omit", signal: AbortSignal.timeout(8000) });
       if (!response.ok) throw new Error(`HLS manifest returned HTTP ${response.status}`);
       info.hlsPlaylist = parseHlsMaster(await response.text(), response.url || info.hls);
     })();

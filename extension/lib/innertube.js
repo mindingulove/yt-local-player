@@ -106,7 +106,7 @@
       await new Promise((r) => setTimeout(r, 100));
     }
     YLP.mark?.("visitorFetchStart");
-    const html = await (await fetch("https://www.youtube.com/", { credentials: "include" })).text();
+    const html = await (await fetch("https://www.youtube.com/", { credentials: "include", signal: AbortSignal.timeout(8000) })).text();
     visitorData = find(html) || null;
     return visitorData;
   }
@@ -115,6 +115,7 @@
     const lang = (navigator.language || "en-US").split("-");
     const origin = globalThis.location?.origin === "https://m.youtube.com" ? "https://m.youtube.com" : "https://www.youtube.com";
     const res = await fetch(`${origin}/youtubei/v1/player?prettyPrint=false`, {
+      signal: AbortSignal.timeout(12000),
       method: "POST",
       redirect: "error",
       credentials: client.web ? "include" : "omit",

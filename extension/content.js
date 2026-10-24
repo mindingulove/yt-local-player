@@ -107,24 +107,28 @@
   const ytPlayer = () => document.querySelector("#movie_player");
 
   // Keep YouTube's own <video> (and any ad in it) paused and muted.
-  function suppressYouTube() {
+  function suppressYouTube(pause = true) {
     const videos = document.querySelectorAll("#movie_player video, ytd-watch-flexy video, ytd-miniplayer video");
     for (const v of videos) {
       if (v.closest("#ylp-overlay")) continue; // never touch our own players
+      v.defaultMuted = true;
       v.muted = true;
-      if (!v.paused) v.pause();
+      if (pause && !v.paused) v.pause();
     }
   }
 
   function onAnyPlay(e) {
     const t = e.target;
-    if (overlay && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
-      e.target.muted = true;
-      e.target.pause();
+    if ((overlay || (settings.enabled && videoIdFromUrl())) && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
+      t.defaultMuted = true;
+      t.muted = true;
+      if (overlay) t.pause();
     }
   }
 
   function teardown() {
+    playToken++;
+    overlay?.cancelPlayback?.();
     clearDislikes();
     document.documentElement.classList.remove("ylp-mini-active");
     clearTimeout(pollTimer);
@@ -150,7 +154,6 @@
     ytPlayer()?.classList.remove("ylp-active");
     overlay = null;
     info = null;
-    playToken++;
     currentId = null;
   }
 
@@ -240,6 +243,7 @@
   }
 
   function showError(title, detail, ...buttons) {
+    overlay?.cancelPlayback?.();
     setStatus(
       h("div", {}, title),
       detail ? h("pre", {}, detail) : null,
@@ -362,27 +366,81 @@
     teardown();
     currentId = id; // remember so we don't take over this video again
     const v = ytPlayer()?.querySelector("video");
-    if (v) v.muted = false;
+    if (v) {
+      v.defaultMuted = v.muted = true;
+      v.play().catch(() => {});
+    }
   }
 
-  // Seek to `at` once metadata is available, then play unless `paused`.
+  // Request playback immediately; restore the position when metadata arrives.
   function resumeAt(at, paused) {
     const video = overlay.video;
+    const token = playToken;
+    const active = () => token === playToken && overlay?.video === video;
+    let playPending = false;
     const go = () => {
-      if (at) video.currentTime = at;
-      if (!paused) video.play().catch((e) => {
+      if (!active()) return;
+      if (at) video.currentTime = Math.min(at, Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.1) : at);
+      if (!paused && video.paused && !playPending) play();
+    };
+    if (video.readyState < 1) {
+      video.addEventListener("loadedmetadata", go, { once: true });
+      const cancel = overlay.cancelPlayback;
+      overlay.cancelPlayback = () => {
+        video.removeEventListener("loadedmetadata", go);
+        cancel?.();
+      };
+    }
+    // Request playback now: waiting for metadata can leave a browser that
+    // defers preloading waiting forever for a playback request.
+    const play = () => {
+      playPending = true;
+      video.play().catch((e) => {
+        if (!active()) return;
         // Safari refuses autoplay with sound unless youtube.com allows it.
         // Start muted instead and offer to unmute.
-        if (e.name !== "NotAllowedError" || video.muted || overlay?.video !== video) return;
+        if (e.name !== "NotAllowedError") return;
+        const prompt = () => showToast("Autoplay was blocked. Press Play to start.", "Play", () => video.play().catch(() => {}), 15000);
+        if (video.muted) return prompt();
         video.muted = true;
         video.play().then(
-          () => showToast("Muted: the browser blocked autoplay with sound", "Unmute", () => (video.muted = false), 15000),
-          () => (video.muted = false)
+          () => { if (active()) showToast("Muted: the browser blocked autoplay with sound", "Unmute", () => (video.muted = false), 15000); },
+          () => { if (active()) { video.muted = false; prompt(); } }
         );
-      });
+      }).finally(() => { playPending = false; });
     };
     if (video.readyState >= 1) go();
-    else video.addEventListener("loadedmetadata", go, { once: true });
+    else if (!paused) play();
+  }
+
+  // Some native HLS/MSE failures never emit an error. Bound startup and
+  // release every listener when a quality change or navigation replaces it.
+  function watchPlayback(video, token, fail) {
+    let timer;
+    let position = video.currentTime;
+    const stop = () => {
+      clearTimeout(timer);
+      video.removeEventListener("error", failed);
+    };
+    const failed = () => {
+      stop();
+      if (token === playToken && overlay?.video === video) fail(video.error || new Error("The stream did not start."));
+    };
+    const check = () => {
+      if (token !== playToken || overlay?.video !== video) return stop();
+      // Background tabs can legitimately defer media loading. A loaded,
+      // paused video may have been paused by the user or autoplay policy.
+      const advanced = Math.abs(video.currentTime - position) > 0.1;
+      position = video.currentTime;
+      if (document.hidden || video.ended || advanced || (video.paused && video.readyState >= 2)) {
+        timer = setTimeout(check, 25000);
+        return;
+      }
+      failed();
+    };
+    video.addEventListener("error", failed);
+    timer = setTimeout(check, 25000);
+    overlay.cancelPlayback = stop;
   }
 
   // Used by the helper source: plain progressive file.
@@ -397,11 +455,12 @@
   let info = null; // YLP.getPlayer() result for the current video
   let playToken = 0; // invalidates stale async work when the source changes
 
-  function tryNextClient() {
+  function tryNextClient(resume = null) {
     if (!overlay || !info?.client) return false;
     const failed = overlay.failedClients ||= [];
     if (failed.includes(info.client)) return false;
     failed.push(info.client);
+    overlay.cancelPlayback?.();
     dash?.destroy();
     dash = null;
     overlay.hls?.destroy();
@@ -409,6 +468,7 @@
     // Invalidate pending media errors before the next request starts.
     playToken++;
     overlay.triedHls = false;
+    overlay.resumeState = resume;
     overlay.infoPromise = YLP.getPlayer(currentId, { skipClients: failed });
     playInBrowser(currentId);
     return true;
@@ -441,7 +501,13 @@
     if (token !== playToken || id !== currentId || !overlay) return;
     buildToolbar();
     overlay.controls.setStoryboard(info.storyboard);
-    await applyQuality(selectedQuality(), true);
+    const resume = overlay.resumeState;
+    delete overlay.resumeState;
+    const target = overlay;
+    const starting = applyQuality(selectedQuality(), true, false, resume);
+    const playbackToken = playToken;
+    await starting;
+    if (overlay !== target || playToken !== playbackToken) return;
     applyCaptions(preferredCaption());
   }
 
@@ -464,35 +530,36 @@
     return heights.find((h) => h <= want) ?? heights[heights.length - 1] ?? (info.hls ? "auto" : undefined);
   }
 
-  async function applyQuality(q, initial = false, forceDash = false) {
+  async function applyQuality(q, initial = false, forceDash = false, resume = null) {
     const token = ++playToken;
     const video = overlay.video;
-    const at = initial ? startTimeFromUrl() : video.currentTime;
-    const paused = initial ? false : video.paused;
+    const at = resume?.at ?? (initial ? startTimeFromUrl() : video.currentTime);
+    const paused = resume?.paused ?? (initial ? false : video.paused);
     const audioTrack = YLP.selectedAudioTrack(info, overlay.audioTrackId);
     const selectHlsAudio = (info.audioTracks?.length || 0) > 1 || YLP.hlsHasMultipleAudio(info);
+    overlay.cancelPlayback?.();
     dash?.destroy();
     dash = null;
     overlay.hls?.destroy();
     overlay.hls = null;
+    // Show the media element before attaching MSE: hidden media can defer
+    // loading, and users need access to Play even while startup is pending.
+    showVideo();
     const hlsVariant = YLP.hlsVideoVariants(info, overlay.audioTrackId).find((v) => v.height === q);
     if (!forceDash && (q === "auto" || hlsVariant)) {
-      video.addEventListener(
-        "error",
-        () => {
-          // HLS failed: fall back to the best fixed quality.
-          if (token !== playToken || !overlay) return;
-          overlay.triedHls = true;
-          const fixed = YLP.playableVideoFormats(info).find((f) => f.height === q) || YLP.playableVideoFormats(info)[0];
-          if (fixed) applyQuality(fixed.height, initial, true);
-          else if (!tryNextClient()) showError("Safari couldn't play this video.", overlay.video.error?.message, btnRetry(), btnHelper());
-        },
-        { once: true }
-      );
+      watchPlayback(video, token, (e) => {
+        // HLS failed: fall back to the best fixed quality.
+        if (token !== playToken || !overlay) return;
+        overlay.triedHls = true;
+        const fixed = YLP.playableVideoFormats(info).find((f) => f.height === q) || YLP.playableVideoFormats(info)[0];
+        if (fixed) applyQuality(fixed.height, initial, true, { at: video.currentTime || at, paused });
+        else if (!tryNextClient({ at: video.currentTime || at, paused })) showError("Couldn't play this video.", e.message, btnRetry(), btnHelper());
+      });
       // A variant with AUDIO="..." can be video-only: its audio URI lives
       // in the master. Keep that master in hls.js when fixing its resolution.
       if (video.canPlayType("application/vnd.apple.mpegurl") && !selectHlsAudio && !hlsVariant?.audioGroup) {
         video.src = hlsVariant?.uri || info.hls; // fixed native HLS or adaptive master
+        video.load();
       } else if (globalThis.Hls?.isSupported()) {
         // hls.js handles Chrome/Firefox and language-filtered Safari streams.
         // Workers stay off because the page's CSP can block blob workers.
@@ -508,13 +575,16 @@
           if (index >= 0) hls.currentLevel = index;
         });
         hls.on(Hls.Events.ERROR, (_e, data) => {
-          if (data.fatal && token === playToken && overlay) video.dispatchEvent(new Event("error"));
+          // A rejected signed stream will not recover by retrying its segments.
+          // hls.js initially reports HTTP 403 as nonfatal and may retry for a minute.
+          if ((data.fatal || data.response?.code === 403) && token === playToken && overlay) video.dispatchEvent(new Event("error"));
         });
         hls.loadSource(info.hls);
         hls.attachMedia(video);
       } else {
         video.dispatchEvent(new Event("error")); // falls back to a fixed quality
       }
+      if (token === playToken && overlay) resumeAt(at, paused);
     } else {
       const vf = YLP.playableVideoFormats(info).find((f) => f.height === q);
       const af = YLP.playableAudioFormat(info, overlay.audioTrackId);
@@ -523,20 +593,22 @@
         if (info.hls && !overlay.triedHls) {
           console.warn("[YT Local Player] fixed quality failed, falling back to Auto:", e);
           overlay.triedHls = true;
-          return applyQuality("auto", initial);
+          return applyQuality("auto", initial, false, { at: video.currentTime || at, paused });
         }
-        if (!tryNextClient()) showError("Playback failed.", String(e.message || e), btnRetry(), btnHelper());
+        if (!tryNextClient({ at: video.currentTime || at, paused })) showError("Playback failed.", String(e.message || e), btnRetry(), btnHelper());
       };
-      dash = new YLP.DashPlayer(video, vf, af, info.durationSec, fail);
+      watchPlayback(video, token, fail);
       try {
-        await dash.start();
+        dash = new YLP.DashPlayer(video, vf, af, info.durationSec, fail);
+        const starting = dash.start();
+        resumeAt(at, paused);
+        await starting;
       } catch (e) {
         return fail(e);
       }
     }
     if (token !== playToken || !overlay) return;
     showVideo();
-    resumeAt(at, paused);
     restoreCaptionMode();
     renderSaveButton();
   }
@@ -1286,7 +1358,12 @@
     }
     if (id === currentId) return;
     teardown();
-    if (id) setup(id);
+    if (id) {
+      // Mute once at navigation, before stream discovery. Users can still
+      // unmute native live playback themselves after it starts.
+      suppressYouTube(false);
+      setup(id);
+    }
   }
 
   // ---- mini player ----------------------------------------------------------
