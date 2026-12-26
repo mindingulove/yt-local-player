@@ -58,6 +58,7 @@ test('HLS-only resolutions populate the quality choices for the selected audio l
   const context = vm.createContext({ URL, browser: {} });
   vm.runInContext(audioCode, context);
   context.YLP.playableVideoFormats = (info) => info.videoFormats;
+  context.YLP.playableAudioFormat = () => ({ mimeType: "audio/mp4" });
   vm.runInContext(code, context);
   const info = { hls: 'https://media.invalid/master', audioTracks: tracks, videoFormats: [],
     hlsPlaylist: audio.parseHlsMaster(manifest, 'https://media.invalid/master') };

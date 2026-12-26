@@ -33,7 +33,7 @@ test('player API identifies active/upcoming broadcasts and allows archives', asy
 
 function lifecycle(getPlayer, source = 'browser') {
   // Expose lifecycle functions without registering browser listeners. Reaching
-  // buildOverlay marks the first player mutation; live pages must never do so.
+  // buildOverlay marks the first visible player mutation.
   let code = fs.readFileSync(root + '/extension/content.js', 'utf8');
   code = code.slice(0, code.indexOf('  // Only one copy of this script'));
   code += `\nsettings.source = ${JSON.stringify(source)};
@@ -53,15 +53,10 @@ function lifecycle(getPlayer, source = 'browser') {
   return context.lifecycle;
 }
 
-test('live and upcoming streams bypass takeover in both sources; next VOD takes over', async () => {
+test('mounts the player before stream lookup finishes in either source', async () => {
   for (const source of ['browser', 'helper']) {
-    for (const flag of ['isLive', 'isUpcoming']) {
-      const app = lifecycle(async (id) => id === 'live' ? { [flag]: true } : {}, source);
-      await app.setup('live');
-      assert.equal(app.current(), 'live');
-      app.teardown();
-      await assert.rejects(app.setup('vod'), /takeover/);
-    }
+    const app = lifecycle(() => new Promise(() => {}), source);
+    await assert.rejects(app.setup('video'), /takeover/);
   }
 });
 

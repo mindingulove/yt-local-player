@@ -50,17 +50,84 @@ async function getDislikes(videoId) {
   finally { dislikePending.delete(videoId); }
 }
 
+// Safari starts the executable embedded in its signed extension on first use.
+let nativeEndpoint;
+const sessionPattern = "[a-f0-9-]{36}";
+const helperPath = new RegExp(`^/(?:ping|(?:release|status)\\?session=${sessionPattern}|prepare\\?session=${sessionPattern}&v=[\\w-]{11}&height=(?:auto|144|240|360|480|720|1080)&lang=[a-zA-Z0-9-]{0,35}(?:&start=[0-9]{1,7})?)$`);
+const tabSessions = new Map();
+const preparing = new Map();
+async function helperRequest(path) {
+  if (!helperPath.test(path)) return { state: "error", error: "Invalid helper request." };
+  const bundled = browser.runtime.getURL("").startsWith("safari-web-extension:");
+  try {
+    let base = HELPER;
+    const headers = { "X-YLP-Helper": "extension" };
+    if (bundled) {
+      nativeEndpoint ??= browser.runtime.sendNativeMessage("application.id", { type: "startHelper" });
+      const endpoint = await nativeEndpoint;
+      if (!(endpoint?.port > 0 && endpoint.port <= 65535 && /^[a-f0-9]{64}$/.test(endpoint.token))) {
+        throw new Error(endpoint?.error || "Safari could not start the bundled helper.");
+      }
+      base = `http://127.0.0.1:${endpoint.port}`;
+      headers["X-YLP-Helper"] = endpoint.token;
+    }
+    const res = await fetch(base + path, { headers, credentials: "omit", redirect: "error", signal: AbortSignal.timeout(6000) });
+    if (!res.ok) throw new Error(`Local helper returned HTTP ${res.status}.`);
+    return await res.json();
+  } catch (e) {
+    nativeEndpoint = undefined;
+    return { state: "offline", error: String(e.message || e) };
+  }
+}
+
 // Returns a promise for messages that expect an answer, else undefined.
-function handle(msg) {
+let offscreenStartup;
+async function selectWasmFormats(input) {
+  if (typeof Worker !== "undefined") return globalThis.selectWithWasmWorker(input);
+  const offscreen = globalThis.chrome?.offscreen;
+  if (!offscreen) throw new Error("This browser cannot start the packaged yt-dlp worker.");
+  if (!offscreenStartup) {
+    offscreenStartup = (async () => {
+      const url = "lib/wasm-player/offscreen.html";
+      const contexts = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [chrome.runtime.getURL(url)] });
+      if (!contexts.length) await offscreen.createDocument({ url, reasons: ["WORKERS"], justification: "Run local yt-dlp format selection" });
+    })().finally(() => { offscreenStartup = null; });
+  }
+  await offscreenStartup;
+  return chrome.runtime.sendMessage({ type: "wasmOffscreenSelect", input });
+}
+
+async function sessionRequest(path, tabId) {
+  if (!helperPath.test(path) || path === "/ping") return helperRequest(path);
+  const key = new URLSearchParams(path.split("?")[1]).get("session");
+  if (path.startsWith("/prepare")) {
+    tabSessions.set(tabId, key);
+    const pending = helperRequest(path);
+    preparing.set(key, pending);
+    try { return await pending; } finally { preparing.delete(key); }
+  }
+  if (path.startsWith("/release")) {
+    if (tabSessions.get(tabId) === key) tabSessions.delete(tabId);
+    await preparing.get(key);
+  }
+  return helperRequest(path);
+}
+
+browser.tabs?.onRemoved?.addListener((tabId) => {
+  const key = tabSessions.get(tabId);
+  if (key) void sessionRequest(`/release?session=${key}`, tabId);
+});
+
+function handle(msg, sender) {
   switch (msg?.type) {
+    case "wasmSelect":
+      return selectWasmFormats(msg.input);
     case "returnDislike":
       return getDislikes(msg.videoId);
 
     // Local yt-dlp helper.
     case "helper":
-      return fetch(`${HELPER}${msg.path}`)
-        .then((r) => r.json())
-        .catch((e) => ({ state: "offline", error: String(e) }));
+      return sessionRequest(msg.path, sender?.tab?.id);
 
     // SponsorBlock segments, looked up by a 4-char SHA-256 prefix of the video
     // id so the server never learns exactly which video is being watched.
@@ -108,8 +175,8 @@ function handle(msg) {
 
 // sendResponse + `return true` works in Safari, Chrome and Firefox alike
 // (Chrome ignores a promise returned from the listener).
-browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  const result = handle(msg);
+browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const result = handle(msg, sender);
   if (!result) return false;
   result.then(sendResponse, (e) => sendResponse({ error: String(e) }));
   return true;

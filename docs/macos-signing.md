@@ -1,6 +1,6 @@
 # Build and sign for Safari on macOS
 
-**You can complete the main guide entirely in Xcode and Finder. Terminal is not required.**
+**Prepare the bundled runtime tools once, then build and sign the app in Xcode.**
 Sign in with your own Apple ID (now called an Apple Account), select your team, and let
 Xcode sign both the app and extension. A free **Personal Team** works for personal use;
 paid Apple Developer Program membership is not needed for this local build.
@@ -27,19 +27,17 @@ with your own signing settings below.
    **yt-local-player-main** folder. That folder contains **README.md**, **extension**,
    **vendor**, and **YT Local Player**; it is the source folder used below.
 
-You do not need Node.js, npm, Homebrew, or the optional yt-dlp helper for this build.
+## 2. Prepare the bundled tools
 
-## 2. Copy the bundled HLS library in Finder
+On the build Mac, install Python 3.12 and npm. From the source folder run:
 
-Do this before building: the command-line installer normally performs this copy, but an
-Xcode-only build needs you to do it once yourself.
+```sh
+python3 scripts/package-wasm.py
+scripts/package-helper.sh
+cp vendor/hls.min.js extension/lib/hls.min.js
+```
 
-1. In the extracted source folder, open **vendor**.
-2. Select **hls.min.js** and choose **Edit → Copy** (or press **⌘C**).
-3. Return to the source folder, then open **extension → lib**.
-4. Choose **Edit → Paste Item** (or press **⌘V**). Replace the existing file if asked.
-
-The destination must be **extension/lib/hls.min.js**. Keep the other files in that folder.
+The Safari installer runs these steps automatically. People using the built app need only the app.
 
 ## 3. Open the exact project file
 

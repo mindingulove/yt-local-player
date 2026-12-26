@@ -9,3 +9,4 @@ Local.xcconfig
 dist/
 node_modules/
 extension/lib/hls.min.js
+extension/lib/wasm-runtime/

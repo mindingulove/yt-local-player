@@ -2,10 +2,10 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createContext, runInContext } = require('node:vm');
-const { webcrypto, createHash } = require('node:crypto');
 const { test } = require('node:test');
 
 const code = readFileSync(join(__dirname, '../extension/lib/innertube.js'), 'utf8');
+const pageSession = readFileSync(join(__dirname, '../extension/lib/page-session.js'), 'utf8');
 const playable = (id) => ({
   playabilityStatus: { status: 'OK' },
   videoDetails: { videoId: id },
@@ -21,13 +21,29 @@ function client(respond, options = {}) {
     ...options.config,
   };
   const document = {
-    cookie: options.cookies || '',
+    get cookie() { throw new Error('Player must let the browser handle its cookies'); },
     scripts: [{ textContent: `ytcfg.set(${JSON.stringify(config)});` }],
   };
   if (options.player) document.scripts.push({ textContent: `var ytInitialPlayerResponse = ${JSON.stringify(options.player)};` });
+  if (options.live) {
+    const listeners = {};
+    document.documentElement = { appendChild() {} };
+    document.createElement = (localName) => ({
+      localName, dataset: {}, attributes: {},
+      hasAttribute(key) { return key === "data-video-id" ? this.dataset.videoId != null : Object.hasOwn(this.attributes, key); },
+      setAttribute(key, value) { this.attributes[key] = value; },
+      getAttribute(key) { return this.attributes[key] ?? null; },
+      dispatchEvent(event) { listeners[event.type]({ target: this }); },
+      remove() {},
+    });
+    document.addEventListener = (type, fn) => { listeners[type] = fn; };
+    document.querySelector = () => ({ getPlayerResponse: () => options.live.player });
+    runInContext(pageSession, createContext({ document, window: { ytcfg: { get: (key) => options.live.config[key] } } }));
+  }
   const requests = [];
   const ctx = createContext({
-    document, crypto: webcrypto, TextEncoder, AbortSignal,
+    document, TextEncoder, AbortSignal, Event,
+    window: { MediaSource: { isTypeSupported: options.supports || (() => true) } },
     location: { origin: options.origin || 'https://www.youtube.com' },
     navigator: { language: 'en-GB', userAgent: 'Safari' },
     fetch: async (url, init) => {
@@ -36,59 +52,37 @@ function client(respond, options = {}) {
       return { ok: true, json: async () => respond(request, requests.length) };
     },
   });
+  for (const file of ['audio.js', 'dash-player.js']) {
+    runInContext(readFileSync(join(__dirname, '../extension/lib', file), 'utf8'), ctx);
+  }
+  if (options.prepareStreams) ctx.YLP.decipherStreams = options.prepareStreams;
   runInContext(code, ctx);
-  return { getPlayer: ctx.YLP.getPlayer, requests, document };
+  return { getPlayer: ctx.YLP.getPlayer, getLoginState: ctx.YLP.getLoginState, requests, document };
 }
 
-test('web request carries browser cookies, matching session, account and valid cookie hashes', async () => {
+test('signed-in web requests use the browser cookie jar without reading cookies or building credentials', async () => {
   const app = client(() => playable('video'), {
-    cookies: 'SAPISID=test-session; __Secure-1PAPISID=first-party; __Secure-3PAPISID=third-party',
     config: { SESSION_INDEX: 2, LOGGED_IN: true, DELEGATED_SESSION_ID: 'channel-id' },
   });
   assert.equal((await app.getPlayer('video')).client, 'WEB');
   const req = app.requests[0];
-  assert.equal(req.credentials, 'include');
+  assert.equal(req.credentials, 'same-origin');
   assert.equal(req.redirect, 'error');
   assert.equal(req.headers['X-Goog-AuthUser'], '2');
   assert.equal(req.headers['X-Goog-PageId'], 'channel-id');
-  assert.equal(req.headers['X-Youtube-Bootstrap-Logged-In'], 'true');
-  assert.equal(req.headers['X-Origin'], 'https://www.youtube.com');
-  assert.equal(req.body.context.client.visitorData, 'visitor');
+  assert.equal(req.headers.Authorization, undefined);
   assert.equal(req.body.context.client.gl, 'BR');
-  const tokens = req.headers.Authorization.split(' ');
-  for (const [i, scheme, sid] of [[0, 'SAPISIDHASH', 'test-session'], [2, 'SAPISID1PHASH', 'first-party'], [4, 'SAPISID3PHASH', 'third-party']]) {
-    assert.equal(tokens[i], scheme);
-    const [timestamp, hash] = tokens[i + 1].split('_');
-    assert.equal(hash, createHash('sha1').update(`${timestamp} ${sid} https://www.youtube.com`).digest('hex'));
-  }
-  assert.ok(!JSON.stringify(req).includes('test-session'));
 });
 
-test('retry rereads rotated cookies and supports 3P cookie without SAPISID', async () => {
-  const app = client(() => playable('video'), { cookies: '__Secure-3PAPISID=old' });
-  await app.getPlayer('video');
-  app.document.cookie = '__Secure-3PAPISID=new';
-  await app.getPlayer('video');
-  assert.match(app.requests[1].headers.Authorization, /^SAPISIDHASH /);
-  assert.notEqual(app.requests[0].headers.Authorization, app.requests[1].headers.Authorization);
-});
-
-test('mobile cookies and authorization use the same YouTube origin', async () => {
-  const app = client(() => playable('video'), { origin: 'https://m.youtube.com', cookies: 'SAPISID=mobile' });
+test('mobile web requests stay on the current YouTube origin', async () => {
+  const app = client(() => playable('video'), { origin: 'https://m.youtube.com' });
   await app.getPlayer('video');
   assert.ok(app.requests[0].url.startsWith('https://m.youtube.com/'));
-  assert.equal(app.requests[0].headers['X-Origin'], 'https://m.youtube.com');
-});
-
-test('logged-out request uses browser cookies without fabricating authorization', async () => {
-  const app = client(() => playable('video'));
-  await app.getPlayer('video');
-  assert.equal(app.requests[0].credentials, 'include');
-  assert.equal(app.requests[0].headers.Authorization, undefined);
+  assert.equal(app.requests[0].credentials, 'same-origin');
 });
 
 test('app fallback receives neither login cookies nor web authorization', async () => {
-  const app = client((req) => req.body.context.client.clientName === 'WEB' ? blocked : playable('video'), { cookies: 'SAPISID=secret' });
+  const app = client((req) => req.body.context.client.clientName === 'WEB' ? blocked : playable('video'), { config: { LOGGED_IN: false } });
   assert.equal((await app.getPlayer('video')).client, 'VISIONOS');
   assert.equal(app.requests.length, 2);
   assert.equal(app.requests[1].credentials, 'omit');
@@ -111,12 +105,54 @@ test('web cipher-only response does not prevent trying an app client', async () 
   assert.equal((await app.getPlayer('video')).client, 'VISIONOS');
 });
 
+test('skips MP4 streams when the browser cannot play their video or audio codec', async () => {
+  const videoType = 'video/mp4; codecs="avc1.640033"';
+  const audioType = 'audio/mp4; codecs="mp4a.40.2"';
+  const mp4 = {
+    ...playable('video'),
+    streamingData: { adaptiveFormats: [videoType, audioType].map((mimeType) => ({
+      url: 'https://media.invalid/track', indexRange: { start: 0, end: 10 }, height: 720, mimeType,
+    })) },
+  };
+  for (const unsupported of [videoType, audioType]) {
+    const app = client(() => playable('video'), { player: mp4, supports: (type) => type !== unsupported });
+    assert.equal((await app.getPlayer('video')).client, 'WEB');
+    assert.equal(app.requests.length, 1);
+  }
+});
+
 test('preserves login challenge when all clients reject playback', async () => {
   const app = client(() => blocked);
   const info = await app.getPlayer('video');
   assert.equal(info.loginRequired, true);
   assert.equal(info.reason, blocked.playabilityStatus.reason);
   assert.equal(app.requests.length, 3);
+});
+
+test('uses the active signed-in player after in-tab navigation', async () => {
+  const app = client(() => blocked, {
+    player: playable('old'),
+    live: { config: { LOGGED_IN: true }, player: playable('current') },
+  });
+  assert.equal((await app.getPlayer('current')).client, 'WEB_PAGE');
+  assert.equal(app.requests.length, 0);
+});
+
+test('account switch uses current visitor and account; rejected playback stays signed in', async () => {
+  const app = client(() => blocked, {
+    config: { LOGGED_IN: true, SESSION_INDEX: 0, DELEGATED_SESSION_ID: 'previous-channel' },
+    player: playable('current'),
+    live: { config: { LOGGED_IN: true, SESSION_INDEX: 1, VISITOR_DATA: 'current-visitor' }, player: playable('previous') },
+  });
+  assert.equal((await app.getPlayer('current')).reason, blocked.playabilityStatus.reason);
+  assert.equal(app.requests.length, 1);
+  const req = app.requests[0];
+  assert.equal(req.credentials, 'same-origin');
+  assert.equal(req.headers['X-Goog-AuthUser'], '1');
+  assert.equal(req.headers['X-Goog-Visitor-Id'], 'current-visitor');
+  assert.equal(req.headers['X-Goog-PageId'], undefined);
+  assert.equal((await app.getPlayer('current', { skipClients: ['WEB'] })).ok, false);
+  assert.equal(app.requests.length, 1);
 });
 
 test('page config with braces and escaped quotes is parsed as data', async () => {
@@ -148,4 +184,81 @@ test('download lookup skips HLS-only results without changing normal playback se
   assert.equal(download.client, 'VISIONOS');
   assert.equal(download.videoFormats.length, 1);
   assert.equal(download.audioFormats.length, 1);
+});
+
+test('in-player account link preserves the video, playlist and playback time', () => {
+  let script = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  script = script.slice(0, script.indexOf('  // Only one copy of this script'));
+  script += "\ncurrentId = 'video'; overlay = { video: { currentTime: 42 } }; globalThis.sign = signInUrl; })();";
+  const location = { href: 'https://www.youtube.com/watch?v=video&list=one' };
+  const ctx = createContext({ URL, location });
+  runInContext(script, ctx);
+  const signin = new URL(ctx.sign());
+  const chooser = new URL(ctx.sign(true));
+  assert.equal(chooser.origin, 'https://accounts.google.com');
+  assert.equal(chooser.searchParams.get('continue'), signin.href);
+  assert.equal(signin.origin, 'https://www.youtube.com');
+  assert.equal(signin.searchParams.get('next'), '/watch?v=video&list=one&t=42s');
+});
+
+test('returning from sign-in removes the player prompt using the current page session', () => {
+  const live = { config: { LOGGED_IN: false } };
+  const app = client(() => blocked, { live });
+  let script = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  script = script.slice(0, script.indexOf('  // Only one copy of this script'));
+  script += "\ncurrentId = 'video'; overlay = { account: {hidden:true}, initialLoginState:false }; info = { ok:true }; globalThis.refresh = () => { refreshAccountLink(); return overlay.account.hidden; }; })();";
+  const ctx = createContext({ URLSearchParams, location: {pathname:'/watch', search:'?v=video'}, YLP: app });
+  runInContext(script, ctx);
+  assert.equal(ctx.refresh(), false);
+  live.config.LOGGED_IN = true;
+  assert.equal(ctx.refresh(), true);
+  live.config.LOGGED_IN = false;
+  assert.equal(ctx.refresh(), false);
+  assert.equal(app.requests.length, 0);
+});
+
+test('a direct MP4 with audio plays from the signed-in page without another lookup', async () => {
+  const file = { url: 'https://media.invalid/clip.mp4', height: 360, mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"' };
+  const app = client(() => blocked, { config: {LOGGED_IN:true}, player: {
+    ...playable('current'), streamingData: {formats:[file]}
+  } });
+  const result = await app.getPlayer('current');
+  assert.equal(result.client, 'WEB_PAGE');
+  assert.equal(result.progressiveFormats[0].url, file.url);
+  assert.equal(app.requests.length, 0);
+});
+
+test('stream rejection distinguishes signed-in users from users who need to sign in', async () => {
+  let script = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  script = script.slice(0, script.indexOf('  // Only one copy of this script'));
+  script += `
+    currentId = 'video';
+    overlay = { account: {}, video: {currentTime: 5}, infoPromise: Promise.resolve({ok:false,loginRequired:true,reason:'Verification required'}) };
+    setStatus = () => {}; mark = () => {};
+    showError = (title, detail, ...buttons) => ({ title, buttons });
+    globalThis.run = () => playInBrowser('video');
+  })();`;
+  let signedIn = true;
+  const ctx = createContext({URL, URLSearchParams, location:{href:'https://www.youtube.com/watch?v=video',pathname:'/watch',search:'?v=video'},
+    YLP:{getLoginState:()=>signedIn}, document:{createElement:()=>({addEventListener(){},append(...children){this.children=children;}})}});
+  runInContext(script, ctx);
+  const connected = await ctx.run();
+  assert.equal(connected.title, 'You’re signed in to YouTube.');
+  assert.equal(connected.buttons[0].children[0], 'Retry');
+  assert.equal(connected.buttons[1].children[0], 'Switch account');
+  signedIn = false;
+  const guest = await ctx.run();
+  assert.equal(guest.buttons[0].children[0], 'Sign in to YouTube');
+  assert.equal(new URL(guest.buttons[0].href).origin, 'https://www.youtube.com');
+});
+
+test('a separate format failing preparation preserves a page-provided playable MP4', async () => {
+  const url = 'https://media.invalid/available.mp4';
+  const app = client(() => blocked, { player: {
+    ...playable('current'), streamingData: {formats:[{height:360, mimeType:'video/mp4; codecs="avc1, mp4a"', url}]}
+  }, prepareStreams: async () => { throw new Error('Other format unavailable'); } });
+  const result = await app.getPlayer('current');
+  assert.equal(result.client, 'WEB_PAGE');
+  assert.equal(result.progressiveFormats[0].url, url);
+  assert.equal(app.requests.length, 0);
 });

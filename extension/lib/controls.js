@@ -49,7 +49,11 @@
 
   // opts: { onCaptions(), captionsOn() }
   function createControls(video, root, opts = {}) {
+    const nativeControls = video.controls;
     video.controls = false;
+    const listeners = new AbortController();
+    const listen = (target, type, fn) => target.addEventListener(type, fn, { signal: listeners.signal });
+    const fullscreenTarget = opts.fullscreenTarget || root;
     let storyboard = null;
     let markers = [];
     let dragging = false;
@@ -84,7 +88,7 @@
     const time = el("span", "ylp-time");
     const speedBtn = button(null, "Playback speed", cycleSpeed);
     speedBtn.classList.add("ylp-speed");
-    speedBtn.textContent = "1×";
+    speedBtn.textContent = `${video.playbackRate}×`;
     // Last audible volume, restored when unmuting from the button or slider at 0.
     let lastVolume = video.volume || 1;
     const volBtn = button("volHigh", "Mute (m)", () => {
@@ -128,21 +132,32 @@
     root.append(spinner, bar);
 
     // ---- state → UI ----
-    const duration = () => (isFinite(video.duration) ? video.duration : 0);
+    const duration = () => opts.duration?.() || (Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration : Math.max(video.currentTime || 0, video.seekable.length ? video.seekable.end(video.seekable.length - 1) : 0));
+    const position = () => opts.position?.() ?? video.currentTime;
+    seek.setAttribute("role", "slider");
+    seek.setAttribute("aria-label", "Seek");
+    seek.tabIndex = 0;
 
     function update() {
       const d = duration();
-      const t = video.currentTime;
+      const t = position();
+      seek.setAttribute("aria-valuemin", "0");
+      seek.setAttribute("aria-valuemax", String(Math.ceil(d)));
+      seek.setAttribute("aria-valuenow", String(Math.floor(t)));
+      seek.setAttribute("aria-valuetext", `${fmt(t)} of ${fmt(d)}`);
       if (!dragging) {
-        const pct = d ? (t / d) * 100 : 0;
+        const pct = d ? Math.min(100, (t / d) * 100) : 0;
         played.style.width = `${pct}%`;
         knob.style.left = `${pct}%`;
       }
       let end = 0;
       for (let i = 0; i < video.buffered.length; i++) {
-        if (video.buffered.start(i) <= t + 0.5) end = Math.max(end, video.buffered.end(i));
+        if (video.buffered.start(i) <= video.currentTime + 0.5) end = Math.max(end, video.buffered.end(i));
       }
-      buffered.style.width = d ? `${(end / d) * 100}%` : "0";
+      const offset = Math.max(0, t - video.currentTime);
+      buffered.style.left = d ? `${Math.min(100, offset / d * 100)}%` : "0";
+      buffered.style.width = d ? `${Math.min(end, Math.max(0, d - offset)) / d * 100}%` : "0";
       time.textContent = `${fmt(t)} / ${fmt(d)}`;
     }
 
@@ -206,10 +221,21 @@
       played.style.width = `${frac * 100}%`;
       knob.style.left = `${frac * 100}%`;
       time.textContent = `${fmt(t)} / ${fmt(duration())}`;
-      if (final || !video.fastSeek) video.currentTime = t;
+      if (opts.seek) {
+        if (final) opts.seek(t);
+      } else if (final || !video.fastSeek) video.currentTime = t;
       else video.fastSeek(t);
     }
 
+    seek.addEventListener("keydown", (event) => {
+      const targets = { ArrowLeft: position() - 5, ArrowRight: position() + 5, Home: 0, End: duration() - 0.1 };
+      if (!(event.key in targets) || !duration()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const target = Math.max(0, Math.min(duration(), targets[event.key]));
+      if (opts.seek) opts.seek(target);
+      else video.currentTime = target;
+    });
     seek.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || !duration()) return;
       e.preventDefault();
@@ -234,7 +260,11 @@
       dragTo(e.clientX, true);
     };
     seek.addEventListener("pointerup", endDrag);
-    seek.addEventListener("pointercancel", endDrag);
+    seek.addEventListener("pointercancel", () => {
+      dragging = false;
+      seek.classList.remove("ylp-drag");
+      update();
+    });
     seek.addEventListener("click", (e) => e.stopPropagation());
 
     // ---- storyboard ----
@@ -277,12 +307,12 @@
 
     function toggleFullscreen() {
       if (fullscreenElement()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-      else (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
+      else (fullscreenTarget.requestFullscreen || fullscreenTarget.webkitRequestFullscreen).call(fullscreenTarget);
     }
 
-    const onFullscreen = () => setIcon(fullBtn, fullscreenElement() === root ? "exitFull" : "full");
-    document.addEventListener("fullscreenchange", onFullscreen);
-    document.addEventListener("webkitfullscreenchange", onFullscreen);
+    const onFullscreen = () => setIcon(fullBtn, fullscreenElement() === fullscreenTarget ? "exitFull" : "full");
+    listen(document, "fullscreenchange", onFullscreen);
+    listen(document, "webkitfullscreenchange", onFullscreen);
 
     // ---- auto-hide while playing ----
     function poke() {
@@ -292,24 +322,24 @@
         if (!video.paused && !dragging && !bar.matches(":hover")) root.classList.add("ylp-idle");
       }, 2500);
     }
-    root.addEventListener("mousemove", poke);
-    root.addEventListener("mouseleave", () => !video.paused && root.classList.add("ylp-idle"));
+    listen(root, "mousemove", poke);
+    listen(fullscreenTarget, "mouseleave", () => !video.paused && root.classList.add("ylp-idle"));
 
     // Click the picture to play/pause, double-click for fullscreen.
-    root.addEventListener("click", (e) => {
+    listen(root, "click", (e) => {
       if (e.target === video || e.target === root) togglePlay();
     });
-    root.addEventListener("dblclick", (e) => {
+    listen(root, "dblclick", (e) => {
       if (e.target === video || e.target === root) toggleFullscreen();
     });
 
     // ---- media events ----
-    video.addEventListener("play", syncPlayState);
-    video.addEventListener("pause", syncPlayState);
-    video.addEventListener("timeupdate", () => !raf && update());
-    video.addEventListener("progress", update);
-    video.addEventListener("durationchange", () => (update(), renderMarkers()));
-    video.addEventListener("ratechange", () => (speedBtn.textContent = `${video.playbackRate}×`));
+    listen(video, "play", syncPlayState);
+    listen(video, "pause", syncPlayState);
+    listen(video, "timeupdate", () => !raf && update());
+    listen(video, "progress", update);
+    listen(video, "durationchange", () => (update(), renderMarkers()));
+    listen(video, "ratechange", () => (speedBtn.textContent = `${video.playbackRate}×`));
     function syncVolume() {
       const off = video.muted || video.volume === 0;
       setIcon(volBtn, off ? "volMute" : video.volume < 0.5 ? "volLow" : "volHigh");
@@ -318,15 +348,20 @@
       volSlider.value = String(v);
       volSlider.style.setProperty("--v", `${v * 100}%`);
     }
-    video.addEventListener("volumechange", syncVolume);
+    listen(video, "volumechange", syncVolume);
     syncVolume();
-    video.addEventListener("waiting", () => root.classList.add("ylp-buffering"));
-    for (const ev of ["playing", "canplay", "seeked", "pause"]) video.addEventListener(ev, () => root.classList.remove("ylp-buffering"));
+    listen(video, "waiting", () => root.classList.add("ylp-buffering"));
+    for (const ev of ["playing", "canplay", "seeked", "pause"]) listen(video, ev, () => root.classList.remove("ylp-buffering"));
     syncPlayState();
 
     return {
       togglePlay,
       toggleFullscreen,
+      refreshTimeline() { update(); renderMarkers(); },
+      setAvailable(available) {
+        playBtn.disabled = !available;
+        pipBtn.disabled = !available;
+      },
       setCaptionsOn(on) {
         ccBtn.classList.toggle("ylp-on", !!on);
       },
@@ -348,8 +383,11 @@
       destroy() {
         cancelAnimationFrame(raf);
         clearTimeout(idleTimer);
-        document.removeEventListener("fullscreenchange", onFullscreen);
-        document.removeEventListener("webkitfullscreenchange", onFullscreen);
+        listeners.abort();
+        video.controls = nativeControls;
+        bar.remove();
+        spinner.remove();
+        root.classList.remove("ylp-idle", "ylp-buffering");
       },
     };
   }

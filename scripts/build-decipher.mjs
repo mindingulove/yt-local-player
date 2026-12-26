@@ -12,7 +12,7 @@ await build({
 });
 
 const licenses = [
-  ['YouTube.js 18.1.0', 'node_modules/youtubei.js/LICENSE'],
+  ['YouTube.js 18.3.0', 'node_modules/youtubei.js/LICENSE'],
   ['Sval 0.6.12', 'node_modules/sval/LICENSE'],
   ['Acorn', 'node_modules/acorn/LICENSE'],
   ['Meriyah', 'node_modules/meriyah/LICENSE.md'],

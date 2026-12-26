@@ -170,7 +170,7 @@
 
   const supported = (f) => {
     const MS = window.MediaSource || window.ManagedMediaSource;
-    return !MS || MS.isTypeSupported(f.mimeType);
+    return !!MS && MS.isTypeSupported(f.mimeType);
   };
 
   // H.264 video formats MSE can play, best first, one per height.

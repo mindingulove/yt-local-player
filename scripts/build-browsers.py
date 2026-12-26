@@ -6,6 +6,8 @@ Safari is built separately with scripts/install-safari.sh.
 """
 import json
 import shutil
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -24,14 +26,16 @@ def build(target):
     (out / "lib" / "browser-shim.js").write_text(SHIM)
 
     manifest = json.loads((SRC / "manifest.json").read_text())
+    manifest["permissions"].remove("nativeMessaging")
     cs = manifest["content_scripts"][0]
     # hls.js is declared by the shared manifest; the API shim must load first.
     cs["js"] = ["lib/browser-shim.js", *cs["js"]]
     if target == "chrome":
         manifest["background"] = {"service_worker": "background.js"}
+        manifest["permissions"].append("offscreen")
         manifest["minimum_chrome_version"] = "116"
     else:
-        manifest["background"] = {"scripts": ["background.js"]}
+        manifest["background"] = {"scripts": ["lib/wasm-player/launch.js", "background.js"]}
         manifest["browser_specific_settings"] = {"gecko": {"id": FIREFOX_ID, "strict_min_version": "128.0"}}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -47,6 +51,7 @@ def build(target):
 
 
 if __name__ == "__main__":
+    subprocess.run([sys.executable, ROOT / "scripts/package-wasm.py"], check=True)
     DIST.mkdir(exist_ok=True)
     for t in ("chrome", "firefox"):
         build(t)

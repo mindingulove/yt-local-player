@@ -9,6 +9,7 @@ OUT="$ROOT/dist/release"
 BUNDLE_PREFIX="${BUNDLE_PREFIX:-io.github.mindingulove}"
 rm -rf "$OUT" && mkdir -p "$OUT"
 
+"$ROOT/scripts/package-helper.sh"
 python3 "$ROOT/scripts/build-browsers.py"
 cp "$ROOT/dist/yt-local-player-chrome.zip" "$ROOT/dist/yt-local-player-firefox.zip" "$OUT/"
 

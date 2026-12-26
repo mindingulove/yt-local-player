@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        ABC122233344455566677781 /* NativeHelper.app */ = {isa = PBXBuildFile; fileRef = ABC122233344455566677783; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+        ABC122233344455566677782 /* ffmpeg */ = {isa = PBXBuildFile; fileRef = ABC122233344455566677784; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		6EAD5B78307A9E950065AEFF /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EAD5B77307A9E950065AEFF /* AppDelegate.swift */; };
 		6EAD5B7C307A9E950065AEFF /* Main.html in Resources */ = {isa = PBXBuildFile; fileRef = 6EAD5B7A307A9E950065AEFF /* Main.html */; };
 		6EAD5B7E307A9E950065AEFF /* Icon.png in Resources */ = {isa = PBXBuildFile; fileRef = 6EAD5B7D307A9E950065AEFF /* Icon.png */; };
@@ -38,6 +40,13 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
+        ABC122233344455566677788 /* Embed Safari helper */ = {
+            isa = PBXCopyFilesBuildPhase;
+            dstPath = "Contents/Helpers";
+            dstSubfolderSpec = 1;
+            files = (ABC122233344455566677781, ABC122233344455566677782);
+            name = "Embed Safari helper";
+        };
 		6EAD5B9C307A9E960065AEFF /* Embed Foundation Extensions */ = {
 			isa = PBXCopyFilesBuildPhase;
 			dstPath = "";
@@ -50,6 +59,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+        ABC122233344455566677783 /* NativeHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "build/helper-tools/dist/NativeHelper.app"; sourceTree = SOURCE_ROOT; };
+        ABC122233344455566677784 /* ffmpeg */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; path = "build/helper-tools/dist/ffmpeg"; sourceTree = SOURCE_ROOT; };
 		6EAD5B74307A9E940065AEFF /* YT Local Player.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "YT Local Player.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		6EAD5B77307A9E950065AEFF /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		6EAD5B7B307A9E950065AEFF /* Base */ = {isa = PBXFileReference; lastKnownFileType = text.html; name = Base; path = Base.lproj/Main.html; sourceTree = "<group>"; };
@@ -184,6 +195,7 @@
 				6EAD5B8B307A9E960065AEFF /* Sources */,
 				6EAD5B8C307A9E960065AEFF /* Frameworks */,
 				6EAD5B8D307A9E960065AEFF /* Resources */,
+                ABC122233344455566677788 /* Embed Safari helper */,
 			);
 			buildRules = (
 			);
@@ -256,6 +268,8 @@
 			);
 		};
 /* End PBXResourcesBuildPhase section */
+
+
 
 /* Begin PBXSourcesBuildPhase section */
 		6EAD5B70307A9E940065AEFF /* Sources */ = {
@@ -427,6 +441,8 @@
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
+                ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+                ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "YT Local Player Extension/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "YT Local Player Extension";
@@ -462,6 +478,8 @@
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
+                ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
+                ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "YT Local Player Extension/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "YT Local Player Extension";

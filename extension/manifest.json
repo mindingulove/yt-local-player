@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "YT Local Player",
-  "version": "2.0.5",
+  "version": "2.2.0",
   "description": "Ad-free native YouTube player that streams straight from YouTube, with Save, captions, SponsorBlock skipping, and ad/Shorts hiding.",
   "permissions": [
-    "storage"
+    "storage",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "*://*.youtube.com/*",
@@ -15,6 +16,7 @@
   ],
   "background": {
     "scripts": [
+      "lib/wasm-player/launch.js",
       "background.js"
     ]
   },
@@ -32,11 +34,23 @@
         "lib/mp4.js",
         "lib/dash-player.js",
         "lib/controls.js",
+        "lib/wasm-player/client.js",
         "content.js"
       ],
       "css": [
         "content.css"
       ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*"
+      ],
+      "js": [
+        "lib/page-session.js"
+      ],
+      "world": "MAIN",
       "run_at": "document_start"
     }
   ],
@@ -60,5 +74,8 @@
     "128": "icons/icon-128.png",
     "256": "icons/icon-256.png",
     "512": "icons/icon-512.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'"
   }
 }

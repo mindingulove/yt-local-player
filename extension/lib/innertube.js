@@ -51,7 +51,7 @@
     return null;
   }
 
-  function pageData() {
+  function pageData(videoId) {
     const config = {};
     let player = null;
     for (const script of document.scripts) {
@@ -59,33 +59,28 @@
       Object.assign(config, jsonAfter(text, /ytcfg\.set\(\s*(?=\{)/));
       player ||= jsonAfter(text, /(?:var\s+)?ytInitialPlayerResponse\s*=\s*(?=\{)/);
     }
+    if (document.documentElement) {
+      const node = document.createElement("template");
+      node.dataset.videoId = videoId;
+      document.documentElement.appendChild(node);
+      try {
+        node.dispatchEvent(new Event("ylp-read-page-session", { bubbles: true }));
+        const live = JSON.parse(node.getAttribute("data-session"));
+        if (live) {
+          // Use the live account as a unit. A previous channel's delegated
+          // session ID must not survive a switch to a personal account.
+          if (typeof live.config?.LOGGED_IN === "boolean") {
+            const sameAccount = ["LOGGED_IN", "SESSION_INDEX", "DELEGATED_SESSION_ID"].every(
+              (key) => config[key] === live.config[key]
+            );
+            return { config: live.config, player: live.player || (sameAccount ? player : null) };
+          }
+          Object.assign(config, live.config);
+          player = live.player || player;
+        }
+      } finally { node.remove(); }
+    }
     return { config, player };
-  }
-
-  // Generate YouTube's normal cookie authentication header in memory. Cookies
-  // and hashes never leave youtube.com and are never saved or sent to a helper.
-  async function authHeaders(config, origin) {
-    const cookies = Object.fromEntries((document.cookie || "").split(/;\s*/).map((entry) => {
-      const i = entry.indexOf("=");
-      return i < 0 ? [entry, ""] : [entry.slice(0, i), entry.slice(i + 1)];
-    }));
-    const timestamp = Math.floor(Date.now() / 1000);
-    const schemes = [
-      ["SAPISIDHASH", cookies.SAPISID || cookies["__Secure-3PAPISID"]],
-      ["SAPISID1PHASH", cookies["__Secure-1PAPISID"]],
-      ["SAPISID3PHASH", cookies["__Secure-3PAPISID"]],
-    ];
-    const auth = await Promise.all(schemes.filter(([, sid]) => sid).map(async ([scheme, sid]) => {
-      const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${timestamp} ${sid} ${origin}`));
-      const hash = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
-      return `${scheme} ${timestamp}_${hash}`;
-    }));
-    return {
-      "X-Goog-AuthUser": String(config.SESSION_INDEX ?? 0),
-      ...(config.DELEGATED_SESSION_ID ? { "X-Goog-PageId": config.DELEGATED_SESSION_ID } : {}),
-      ...(auth.length ? { Authorization: auth.join(" "), "X-Origin": origin } : {}),
-      ...(config.LOGGED_IN ? { "X-Youtube-Bootstrap-Logged-In": "true" } : {}),
-    };
   }
 
   // Keep the visitor ID aligned with the current browser session. A visitor
@@ -106,7 +101,7 @@
       await new Promise((r) => setTimeout(r, 100));
     }
     YLP.mark?.("visitorFetchStart");
-    const html = await (await fetch("https://www.youtube.com/", { credentials: "include", signal: AbortSignal.timeout(8000) })).text();
+    const html = await (await fetch("/", { credentials: "same-origin", signal: AbortSignal.timeout(8000) })).text();
     visitorData = find(html) || null;
     return visitorData;
   }
@@ -118,13 +113,14 @@
       signal: AbortSignal.timeout(12000),
       method: "POST",
       redirect: "error",
-      credentials: client.web ? "include" : "omit",
+      credentials: client.web ? "same-origin" : "omit",
       headers: {
         "Content-Type": "application/json",
         "X-Youtube-Client-Name": client.id,
         "X-Youtube-Client-Version": client.context.clientVersion,
         ...(visitor ? { "X-Goog-Visitor-Id": visitor } : {}),
-        ...(client.web ? await authHeaders(config, origin) : {}),
+        ...(client.web ? { "X-Goog-AuthUser": String(config.SESSION_INDEX ?? 0) } : {}),
+        ...(client.web && config.DELEGATED_SESSION_ID ? { "X-Goog-PageId": config.DELEGATED_SESSION_ID } : {}),
       },
       body: JSON.stringify({
         videoId,
@@ -201,6 +197,8 @@
       isUpcoming: !!j.videoDetails?.isUpcoming || status.status === "LIVE_STREAM_OFFLINE",
       durationSec: +(j.videoDetails?.lengthSeconds || 0),
       hls: sd.hlsManifestUrl || null,
+      progressiveFormats: (sd.formats || []).filter((f) => f.height > 0 && /^https:\/\//.test(f.url) &&
+        /^video\/mp4/.test(f.mimeType) && /avc1/.test(f.mimeType) && /mp4a/.test(f.mimeType)),
       videoFormats: mp4Video,
       audioFormats: mp4Audio,
       audioTracks,
@@ -209,28 +207,79 @@
     };
   }
 
+  function getPageInfo(videoId) {
+    const { config, player } = pageData(videoId);
+    return { ...parse(videoId, player?.videoDetails?.videoId === videoId ? player : {}), signedIn: sessionState(config.LOGGED_IN) };
+  }
+
+  function hasPlaybackSource(info) {
+    return !!(info.hls || info.progressiveFormats?.length || (info.videoFormats.length && YLP.playableVideoFormats(info).length && YLP.playableAudioFormat(info)));
+  }
+
   // Tries each client in order; returns the first playable result (or the
   // first failure, which carries YouTube's reason).
+  function sessionState(loggedIn) {
+    if (typeof loggedIn === "boolean") return loggedIn;
+    if (document.querySelector?.("#avatar-btn img, ytm-topbar-menu-button-renderer img")) return true;
+    if (document.querySelector?.("ytd-masthead a[href*='ServiceLogin'], ytd-masthead a[href*='/signin'], ytm-mobile-topbar-renderer a[href*='/signin']")) return false;
+    return null;
+  }
+
+  // Refresh the flag independently of media lookup, including after returning
+  // from sign-in. This avoids copying the full player response on each check.
+  function getLoginState(initial) {
+    const node = document.createElement("template");
+    node.setAttribute("data-check-login", "");
+    document.documentElement.appendChild(node);
+    try {
+      node.dispatchEvent(new Event("ylp-read-page-session", { bubbles: true }));
+      const value = node.getAttribute("data-signed-in");
+      if (value !== null) return value === "true";
+      return sessionState() ?? initial ?? null;
+    } finally { node.remove(); }
+  }
+
+  function hasWebSession(config) {
+    return sessionState(config.LOGGED_IN) === true;
+  }
+
+  // A direct MP4 already includes audio and video. An unrelated format's
+  // preparation error must not discard that file from an OK player response.
+  async function playbackInfo(videoId, response) {
+    const original = parse(videoId, response);
+    if (!original.ok || original.isLive || original.isUpcoming) return original;
+    try {
+      return parse(videoId, await (YLP.decipherStreams?.(response) || response));
+    } catch (error) {
+      if (!original.progressiveFormats.length) throw error;
+      return { ...original, hls: null, videoFormats: [], audioFormats: [], audioTracks: [] };
+    }
+  }
+
   async function getPlayer(videoId, { skipClients = [], requireMp4 = false } = {}) {
-    const visitor = await getVisitorData().catch(() => null);
     // Read again on every navigation: account, visitor and video can change
     // without reloading the document on YouTube.
-    const { config, player } = pageData();
+    let { config, player } = pageData(videoId);
     const playable = (info) => info.ok && (requireMp4
       ? info.videoFormats.some((f) => +f.contentLength > 0) && info.audioFormats.some((f) => +f.contentLength > 0)
-      : info.hls || (info.videoFormats.length && info.audioFormats.length));
+      : hasPlaybackSource(info));
     if (!skipClients.includes("WEB_PAGE") && player?.videoDetails?.videoId === videoId) {
       // A web HLS manifest can load even while every media segment is denied
       // unless its n signature has been transformed first.
       try {
-        const broadcast = parse(videoId, player);
-        if (broadcast.isLive || broadcast.isUpcoming) return { ...broadcast, client: "WEB_PAGE" };
-        const info = parse(videoId, await (YLP.decipherStreams?.(player) || player));
+        const info = await playbackInfo(videoId, player);
         if (info.isLive || info.isUpcoming || playable(info)) return { ...info, client: "WEB_PAGE" };
       } catch (e) {
         console.warn("[YT Local Player] Page stream signature decoding failed:", e.message);
       }
     }
+    let visitor = config.INNERTUBE_CONTEXT?.client?.visitorData || config.VISITOR_DATA;
+    if (!visitor) {
+      visitor = await getVisitorData().catch(() => null);
+      ({ config } = pageData(videoId));
+      visitor = config.INNERTUBE_CONTEXT?.client?.visitorData || config.VISITOR_DATA || visitor;
+    }
+    const signedIn = hasWebSession(config);
     const web = {
       web: true,
       id: config.INNERTUBE_CONTEXT?.client?.clientName === "MWEB" ? "2" : "1",
@@ -240,16 +289,12 @@
       },
     };
     let first = null;
-    for (const client of [web, ...CLIENTS]) {
+    for (const client of signedIn ? [web] : [web, ...CLIENTS]) {
       if (skipClients.includes(client.context.clientName)) continue;
       try {
         const response = await requestPlayer(videoId, client, visitor, config);
-        const broadcast = parse(videoId, response);
-        if (broadcast.isLive || broadcast.isUpcoming) return { ...broadcast, client: client.context.clientName };
-        const info = parse(videoId, await (YLP.decipherStreams?.(response) || response));
+        const info = await playbackInfo(videoId, response);
         info.client = client.context.clientName;
-        // A live/upcoming broadcast belongs in YouTube's native player even
-        // when this client cannot supply playable streams for it.
         if (info.isLive || info.isUpcoming) return info;
         if (playable(info)) return info;
         // Keep a meaningful rejection instead of an OK response with no URLs,
@@ -266,10 +311,11 @@
   // Caption tracks as listed for the iOS client, whose timedtext URLs work
   // without the PO token that web caption URLs now require.
   async function getAppCaptions(videoId) {
+    if (hasWebSession(pageData(videoId).config)) return [];
     const visitor = await getVisitorData().catch(() => null);
     const ios = CLIENTS.find((c) => c.context.clientName === "IOS");
     return parse(videoId, await requestPlayer(videoId, ios, visitor)).captions;
   }
 
-  globalThis.YLP = Object.assign(globalThis.YLP || {}, { getPlayer, getAppCaptions });
+  globalThis.YLP = Object.assign(globalThis.YLP || {}, { getPlayer, getPageInfo, getLoginState, getAppCaptions, hasPlaybackSource });
 })();

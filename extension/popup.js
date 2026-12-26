@@ -1,6 +1,6 @@
 const DEFAULTS = {
   enabled: true,
-  source: "browser",
+  source: browser.runtime.getURL("").startsWith("safari-web-extension:") ? "helper" : "browser",
   hideAds: true,
   hideShorts: true,
   returnDislike: true,
@@ -30,7 +30,7 @@ function checkHelper() {
   if (el.hidden) return;
   el.textContent = "Checking helper…";
   browser.runtime.sendMessage({ type: "helper", path: "/ping" }).then((r) => {
-    el.textContent = r?.ok ? "Helper: running ✓" : "Helper: not running (start helper/server.py)";
+    el.textContent = r?.ok ? "Helper: running ✓" : (r?.error || "Helper unavailable");
   });
 }
 

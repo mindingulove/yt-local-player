@@ -34,6 +34,16 @@ function player(video = new Video(), extra = {}) {
     info = { hls: 'https://media.invalid/master', videoFormats: [], audioFormats: [] };
     globalThis.app = {
       resumeAt, applyQuality, onAnyPlay,
+      lookup: (initial, events) => {
+        h = (tag, props, label) => label;
+        mark = setStatus = () => {};
+        showError = (title, detail, ...buttons) => events.push([title, ...buttons]);
+        buildToolbar = () => events.push('ready');
+        overlay.controls = { setStoryboard() {} };
+        applyQuality = applyCaptions = preferredCaption = () => {};
+        overlay.infoPromise = Promise.resolve(initial);
+        return playInBrowser(currentId);
+      },
       nativeOnly: () => { overlay = null; },
       invalidate: () => { playToken++; overlay.cancelPlayback?.(); },
       info: (value) => { info = value; },
@@ -64,6 +74,33 @@ function player(video = new Video(), extra = {}) {
     tick: () => { const pending = [...timers.values()]; timers.clear(); pending.forEach((fn) => fn()); } };
 }
 
+test('empty format lookup retries once, recovers or offers Retry, and stops on navigation', async () => {
+  const empty = { ok: true, videoFormats: [], audioFormats: [] };
+  for (const outcome of ['ready', 'empty', 'navigate']) {
+    const app = player();
+    const events = [];
+    let lookups = 0;
+    Object.assign(app.context.YLP, {
+      hasPlaybackSource: (info) => !!info.hls,
+      loadHlsPlaylist: async () => {},
+      getPlayer: async () => {
+        lookups++;
+        return outcome === 'ready' ? { ...empty, hls: 'https://media.invalid/master' } : empty;
+      },
+    });
+    const pending = app.lookup(empty, events);
+    await flush();
+    assert.equal(app.timers.size, 1);
+    if (outcome === 'navigate') app.invalidate();
+    app.tick();
+    await pending;
+    assert.equal(lookups, outcome === 'navigate' ? 0 : 1);
+    assert.equal(app.timers.size, 0);
+    if (outcome === 'empty') assert.deepEqual(Array.from(events[0]), ['No playable formats for this video.', 'Retry', 'Try local helper']);
+    else assert.deepEqual(events, outcome === 'ready' ? ['ready'] : []);
+  }
+});
+
 test('requests playback before metadata, then seeks when metadata arrives', async () => {
   const app = player();
   app.resumeAt(42, false);
@@ -87,7 +124,7 @@ test('the original YouTube player starts muted even before takeover; custom play
   app.onAnyPlay({ target: native });
   assert.equal(native.muted, true);
   assert.equal(native.defaultMuted, true);
-  assert.equal(native.paused, false, 'live/native playback is allowed before takeover');
+  assert.equal(native.paused, true, 'the native player must stay paused before takeover');
   for (const container of ['#ylp-overlay', 'ytd-video-preview']) {
     const other = new NativeVideo();
     other.container = container;
@@ -288,4 +325,34 @@ test('range timeout retries and parent cancellation stops further fetches', asyn
   controller.abort();
   await assert.rejects(context.YLP.fetchRange('https://media.invalid/video?itag=1', 0, 9, controller.signal), { name: 'AbortError' });
   assert.equal(requests, 1);
+});
+
+test('media failures retain the browser code or server refusal without displaying the stream URL', async () => {
+  let code = readFileSync(join(root, 'extension/content.js'), 'utf8');
+  code = code.slice(0, code.indexOf('  // Only one copy of this script')) + '\nglobalThis.explain = explainMediaFailure; })();';
+  const context = vm.createContext({
+    URL, AbortSignal,
+    performance: { getEntriesByName: () => [] },
+    fetch: async () => ({ status: 403 }),
+  });
+  vm.runInContext(code, context);
+  assert.match(await context.explain({src: 'blob:local-test'}, {code: 4}), /media error 4/);
+  const detail = await context.explain({src: 'https://example.googlevideo.com/video?test=private'}, {code: 4});
+  assert.match(detail, /HTTP 403/);
+  assert.doesNotMatch(detail, /private|googlevideo|\[object/);
+});
+
+test('a missing WASM selection response still releases a usable page format', async () => {
+  const file = {height: 360, url: 'https://example.googlevideo.com/file.mp4'};
+  const page = {ok:true, progressiveFormats:[file], videoFormats:[], audioFormats:[]};
+  let timeout;
+  const context = vm.createContext({
+    YLP:{ getPageInfo:()=>page, hasPlaybackSource:()=>true, playableVideoFormats:()=>[], playableAudioFormat:()=>null },
+    browser:{runtime:{sendMessage:()=>new Promise(()=>{})}},
+    setTimeout(fn){ timeout=fn;return 1; }, clearTimeout(){},
+  });
+  vm.runInContext(readFileSync(join(root,'extension/lib/wasm-player/client.js'),'utf8'), context);
+  const lookup = context.YLP.getWasmPlayer('test',new AbortController().signal);
+  timeout();
+  assert.equal((await lookup).progressiveFormats[0], file);
 });

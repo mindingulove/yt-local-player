@@ -35,7 +35,7 @@ test('fixed-quality preference falls back to Auto for HLS-only responses', () =>
   let code = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
   code = code.slice(0, code.indexOf('  // Only one copy of this script'));
   code += '\n globalThis.choose = (data, preference) => { info = data; settings.quality = preference; return selectedQuality(); }; })();';
-  const ctx = vm.createContext({ YLP: { playableVideoFormats: (info) => info.videoFormats }, browser: {} });
+  const ctx = vm.createContext({ YLP: { playableVideoFormats: (info) => info.videoFormats, playableAudioFormat: () => ({ mimeType: "audio/mp4" }) }, browser: {} });
   vm.runInContext(code, ctx);
   assert.equal(ctx.choose({ hls: 'manifest', videoFormats: [] }, 1080), 'auto');
   assert.equal(ctx.choose({ hls: 'manifest', videoFormats: [{ height: 720 }] }, 1080), 720);
