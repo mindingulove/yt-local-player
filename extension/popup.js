@@ -1,6 +1,5 @@
 const DEFAULTS = {
   enabled: true,
-  source: browser.runtime.getURL("").startsWith("safari-web-extension:") ? "helper" : "browser",
   hideAds: true,
   hideShorts: true,
   returnDislike: true,
@@ -26,8 +25,6 @@ const save = (obj) => browser.storage.local.set(obj);
 
 function checkHelper() {
   const el = $("helper");
-  el.hidden = $("source").value !== "helper";
-  if (el.hidden) return;
   el.textContent = "Checking helper…";
   browser.runtime.sendMessage({ type: "helper", path: "/ping" }).then((r) => {
     el.textContent = r?.ok ? "Helper: running ✓" : (r?.error || "Helper unavailable");
@@ -44,11 +41,6 @@ browser.storage.local.get(DEFAULTS).then((s) => {
   }
   $("sbMode").value = s.sbMode;
   $("sbMode").addEventListener("change", () => save({ sbMode: $("sbMode").value }));
-  $("source").value = s.source;
-  $("source").addEventListener("change", () => {
-    save({ source: $("source").value });
-    checkHelper();
-  });
   checkHelper();
 
   $("sbOpts").hidden = !s.sponsorBlock;

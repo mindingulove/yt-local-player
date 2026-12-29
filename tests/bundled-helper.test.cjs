@@ -58,28 +58,24 @@ test('Chrome keeps its existing standalone helper connection', async () => {
   assert.equal((await request('/ping')).ok, true);
 });
 
-test('growing HLS uses the movie duration and seeks in the original video timeline', () => {
+test('seek bar uses original video time for local and distant seeks', async () => {
   const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
   const timeline = content.slice(content.indexOf('  function playerPosition()'), content.indexOf('  function buildOverlay()'));
   const video = { duration: 4, currentTime: 9, seekable: { length: 1, start: () => 0, end: () => 12 } };
-  const overlay = { helperMode: true, video, helperOffset: 0 };
-  const restarts = [];
-  const app = vm.createContext({ overlay, info: { durationSec: 342 }, currentId: 'sample12345', playViaHelper: (...args) => restarts.push(args) });
+  const seeks = [];
+  const overlay = { helperMode: true, helperPlaying: true, helperOffset: 211, video };
+  const app = vm.createContext({ overlay, currentId: 'sample12345', info: { durationSec: 342 },
+    setTimeout, savePosition() {}, playViaHelper: (_, t) => seeks.push(t) });
   vm.runInContext(timeline, app);
   assert.equal(app.playerDuration(), 342);
-  assert.equal(app.playerPosition(), 9);
-  app.seekPlayer(7);
+  assert.equal(app.playerPosition(), 220);
+  app.seekPlayer(218);
   assert.equal(video.currentTime, 7);
-  app.seekPlayer(240);
-  assert.deepEqual(restarts, [['sample12345', 240]]);
-  overlay.helperOffset = 240;
-  video.currentTime = 3;
-  assert.equal(app.playerPosition(), 243);
+  await app.seekPlayer(240);
+  assert.deepEqual(seeks, [240]);
+  overlay.helperTarget = 240;
+  assert.equal(app.playerPosition(), 240);
   assert.equal(app.playerDuration(), 342);
-  app.seekPlayer(246);
-  assert.equal(video.currentTime, 6);
-  app.seekPlayer(0);
-  assert.deepEqual(restarts[1], ['sample12345', 0]);
 });
 
 test('tab closure releases a prepare request even if native startup was still pending', async () => {
@@ -110,4 +106,252 @@ test('tab closure releases a prepare request even if native startup was still pe
   await start;
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, ['/prepare', '/release']);
+});
+
+test('blocked playback offers a one-time switch and keeps the selected source on reload and navigation', async () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const storage = new Map();
+  const calls = [];
+  const errors = [];
+  const tab = new URL('https://www.youtube.com/watch?v=sample12345&t=37s');
+  let helperError;
+  function load() {
+    const context = vm.createContext({
+      URL, URLSearchParams, AbortController, crypto, clearTimeout, clearInterval,
+      setInterval: () => 1, location: tab,
+      history: { replaceState: (_, __, href) => { tab.href = href; } },
+      sessionStorage: {
+        getItem: (key) => storage.get(key),
+        setItem: (key, value) => storage.set(key, value),
+      },
+      document: { querySelector: () => ({ appendChild() {}, classList: { add() {} } }) },
+      browser: { runtime: { sendMessage: async ({path}) => {
+        calls.push(path.split('?')[0]);
+        if (path.startsWith('/prepare')) return { state: 'error', ...helperError };
+      } } },
+      YLP: {
+        getPageInfo: () => ({ signedIn: false }),
+        getLoginState: () => false,
+        getWasmPlayer: async (id) => { calls.push(id); return { ok: false, reason: 'No stream' }; },
+      },
+      errors,
+    });
+    vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
+      settings.source = 'helper';
+      buildOverlay = () => ({
+        video: { currentTime: 0, pause() {}, load() {}, removeAttribute() {}, addEventListener() {} },
+        root: { style: { setProperty() {} } }, toolbar: { querySelectorAll: () => [] },
+        controls: { setStoryboard() {}, refreshTimeline() {} },
+      });
+      mark = suppressYouTube = loadSponsorSegments = buildToolbar = refreshAccountLink = () => {};
+      h = (tag, props, ...children) => ({ ...props, children, addEventListener() {} });
+      setStatus = (...items) => errors.push(items);
+      consumePlayerSwitch();
+      globalThis.app = { setup, extensionVideoId };
+    })();`, context);
+    return context.app;
+  }
+  for (helperError of [
+    { code: 'verification_required', error: 'Verification required.' },
+    { code: 'rate_limited', error: 'Too many requests.' },
+    { error: 'YouTube requires verification for this helper request.' },
+  ]) {
+    storage.set('ylp-helper-verification', '1'); // Old installations may still have this flag.
+    calls.length = errors.length = 0;
+    tab.search = '?v=sample12345&t=37s';
+    const originalUrl = tab.href;
+    tab.assign = href => { tab.href = href; };
+    const app = load();
+    await app.setup('sample12345');
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, ['/prepare', '/release']);
+    assert.equal(tab.href, originalUrl);
+    const buttons = errors.at(-1).at(-1).children;
+    assert.deepEqual(Array.from(buttons, b => b.children[0]), ['Retry', 'Use YouTube player']);
+    buttons[1].onclick();
+    const native = load();
+    assert.equal(native.extensionVideoId(), null);
+    assert.equal(tab.href, originalUrl, 'handoff removed from history');
+    assert.equal(load().extensionVideoId(), 'sample12345', 'reload uses selected source');
+    tab.searchParams.set('v', 'sample67890');
+    assert.equal(native.extensionVideoId(), 'sample67890');
+    tab.href = originalUrl;
+    assert.equal(native.extensionVideoId(), 'sample12345', 'reopening the same video uses selected source');
+    await native.setup('sample12345');
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, ['/prepare', '/release', '/prepare', '/release']);
+  }
+});
+
+test('a refused media stream retries once at 480p without changing the quality preference', async () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const calls = [];
+  const errors = [];
+  const ctx = vm.createContext({
+    URLSearchParams, crypto, clearTimeout, calls, errors,
+    browser: {runtime: { sendMessage: async ({path}) => {
+      const url = new URL(path, 'http://localhost');
+      calls.push([url.pathname, url.searchParams.get('height'), url.searchParams.get('start')]);
+      return url.pathname === '/prepare'
+        ? {state:'error', code:'stream_forbidden', error:'HTTP 403'} : {ok:true};
+    }}},
+  });
+  vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
+    currentId = 'sample12345';
+    settings.quality = 720;
+    info = {};
+    overlay = {video:{pause(){}, load(){}, removeAttribute(){}}, controls:{setStoryboard(){},refreshTimeline(){}}};
+    h = buildToolbar = setStatus = () => {};
+    button = (label, click) => ({ label, click });
+    showError = (title, detail, ...buttons) => { errors.push(detail); globalThis.choices = buttons; };
+    globalThis.run = () => playViaHelper(currentId, 42);
+    globalThis.quality = () => settings.quality;
+  })();`, ctx);
+  await ctx.run();
+  assert.deepEqual(calls, [
+    ['/prepare','720','42'], ['/release',null,null],
+    ['/prepare','480','42'], ['/release',null,null],
+  ]);
+  assert.deepEqual(errors, ['HTTP 403']);
+  assert.equal(ctx.quality(), 720);
+  assert.deepEqual(Array.from(ctx.choices, b => b.label), ['Retry', 'Load from beginning']);
+  await ctx.choices[1].click();
+  assert.deepEqual(calls.slice(4), [
+    ['/prepare','720','0'], ['/release',null,null],
+    ['/prepare','480','0'], ['/release',null,null],
+  ]);
+  assert.deepEqual(Array.from(ctx.choices, b => b.label), ['Retry']);
+});
+
+test('watch page waits through cold startup and resumes when the first segment appears', async () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const requests = [];
+  const timers = [];
+  const playback = [];
+  const messages = [];
+  const mediaUrl = 'http://127.0.0.1:54321/media/fixture/index.m3u8';
+  const replies = [
+    Error('background unavailable'), {state: 'offline'}, {state: 'downloading'},
+    {state: 'offline'}, {state: 'none'}, {state: 'downloading', duration: 1139},
+    {state: 'downloading', mediaUrl, preparedThrough: 470}, {state: 'ready', mediaUrl},
+  ];
+  const ctx = vm.createContext({
+    URLSearchParams, crypto, clearTimeout, messages, playback,
+    setTimeout: (callback, ms) => { timers.push({ callback, ms }); return timers.length; },
+    browser: { runtime: { sendMessage: async ({path}) => {
+      requests.push(new URL(path, 'http://localhost'));
+      const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
+      return reply;
+    } } },
+  });
+  vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
+    currentId = 'sample12345';
+    info = {};
+    overlay = {
+      video: {
+        paused: true, readyState: 0, currentTime: 0, pause() {}, load() {}, removeAttribute() {},
+        addEventListener() {}, canPlayType() { return 'probably'; },
+        async play() { playback.push(this.src); this.paused = false; },
+      },
+      controls: {setStoryboard() {}, refreshTimeline() {}},
+    };
+    h = (tag, props, text) => text;
+    buildToolbar = showVideo = preferredCaption = () => {};
+    setStatus = message => messages.push(message);
+    startTimeFromUrl = () => 433;
+    globalThis.start = () => playViaHelper(currentId);
+    globalThis.leave = () => { currentId = null; };
+  })();`, ctx);
+
+  await ctx.start();
+  const delays = [];
+  while (replies.length) {
+    assert.equal(timers.length, 1);
+    const timer = timers.shift();
+    delays.push(timer.ms);
+    await timer.callback();
+  }
+  assert.deepEqual(requests.map(url => url.pathname), [
+    '/prepare', '/prepare', '/prepare', '/status', '/status', '/prepare', '/status', '/status',
+  ]);
+  assert.equal(new Set(requests.map(url => url.searchParams.get('session'))).size, 1);
+  assert.ok(requests.filter(url => url.pathname === '/prepare').every(url => url.searchParams.get('start') === '433'));
+  assert.deepEqual(delays.slice(0, 2), [500, 1000]);
+  assert.ok(messages.includes('Waiting for first video segment…'));
+  assert.deepEqual(playback, [mediaUrl]);
+  ctx.leave();
+  await timers.shift().callback();
+  assert.equal(requests.length, 8);
+  assert.equal(timers.length, 0);
+});
+
+test('distant seeks delete the prior download before starting only the latest timestamp', async () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const calls = [];
+  const played = [];
+  let finishRelease;
+  const app = vm.createContext({
+    URLSearchParams, crypto, played, setTimeout(fn, ms) { if (ms === 250) setImmediate(fn); }, clearTimeout() {},
+    browser: { runtime: { sendMessage: async ({path}) => {
+      const url = new URL(path, 'http://localhost');
+      calls.push(url);
+      if (url.pathname === '/release') return new Promise(resolve => { finishRelease = resolve; });
+      if (url.pathname === '/status') return {state:'downloading'};
+      return {state: 'downloading', mediaUrl: 'fixture.m3u8', duration: 300, preparedThrough: 2};
+    } } },
+  });
+  vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
+    currentId = 'sample12345'; info = { durationSec: 300 };
+    overlay = {video: {paused:true, seekable:{length:0}, pause(){}, load(){}, removeAttribute(){},
+      canPlayType(){return 'probably';}}, controls:{setStoryboard(){}, refreshTimeline(){}}};
+    buildToolbar = setStatus = h = preferredCaption = showVideo = savePosition = () => {};
+    resumeAt = (local, paused) => played.push([local, paused, overlay.helperOffset]);
+    globalThis.start = () => playViaHelper(currentId, 211);
+    globalThis.seek = seekPlayer;
+  })();`, app);
+  await app.start();
+  const first = app.seek(245);
+  const second = app.seek(255.5);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(u => u.pathname), ['/prepare', '/status', '/release']);
+  assert.equal(calls[1].searchParams.get('at'), '255500');
+  assert.equal(calls[0].searchParams.get('session'), calls[2].searchParams.get('session'));
+  finishRelease({ok:true});
+  await Promise.all([first, second]);
+  assert.deepEqual(calls.map(u => u.searchParams.get('start')), ['211', null, null, '255']);
+  assert.notEqual(calls[0].searchParams.get('session'), calls[3].searchParams.get('session'));
+  assert.deepEqual(played.map(p => Array.from(p)), [[0, false, 211], [0.5, true, 255]]);
+});
+
+test('startup nudges stalled video once inside its buffer and leaves presenting video alone', () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const watcher = content.slice(content.indexOf('  function watchFirstFrames('), content.indexOf('  // Request playback immediately'));
+  const ctx = vm.createContext({document: {hidden:false}});
+  vm.runInContext(watcher, ctx);
+  function fixture() {
+    let onFrame, onTime;
+    const video = {
+      readyState: 2, currentTime: 0, paused: false, seeking: false,
+      buffered: {length: 1, start: () => 0, end: () => 5},
+      requestVideoFrameCallback(fn) { onFrame = fn; return 1; },
+      cancelVideoFrameCallback() { onFrame = null; },
+      addEventListener(_, fn) { onTime = fn; },
+      removeEventListener() { onTime = null; },
+    };
+    ctx.watchFirstFrames({video});
+    return {
+      frame(t) { onFrame?.(0, {mediaTime: t}); },
+      advance(t) { video.currentTime = t; onTime?.(); return video.currentTime; },
+    };
+  }
+  const stalled = fixture();
+  stalled.frame(0);
+  stalled.advance(0.2);
+  assert.equal(stalled.advance(1.2), 1.25);
+  assert.equal(stalled.advance(3), 3);
+  const playing = fixture();
+  playing.frame(0); playing.frame(0.04);
+  playing.advance(0.2);
+  assert.equal(playing.advance(1.2), 1.2);
 });

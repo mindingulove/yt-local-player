@@ -106,11 +106,11 @@
     return visitorData;
   }
 
-  async function requestPlayer(videoId, client, visitor, config = {}) {
+  async function requestPlayer(videoId, client, visitor, config = {}, signal) {
     const lang = (navigator.language || "en-US").split("-");
     const origin = globalThis.location?.origin === "https://m.youtube.com" ? "https://m.youtube.com" : "https://www.youtube.com";
     const res = await fetch(`${origin}/youtubei/v1/player?prettyPrint=false`, {
-      signal: AbortSignal.timeout(12000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12000)]) : AbortSignal.timeout(12000),
       method: "POST",
       redirect: "error",
       credentials: client.web ? "same-origin" : "omit",
@@ -256,6 +256,32 @@
     }
   }
 
+  function webClient(config) {
+    return {
+      web: true,
+      id: config.INNERTUBE_CONTEXT?.client?.clientName === "MWEB" ? "2" : "1",
+      context: {
+        clientName: "WEB", clientVersion: config.INNERTUBE_CLIENT_VERSION || "2.20260708.00.00",
+        ...config.INNERTUBE_CONTEXT?.client,
+      },
+    };
+  }
+
+  // Ask the current web session for fresh URLs supplied directly by YouTube.
+  async function refreshWebPlayback(videoId, failedUrls, signal) {
+    const { config } = pageData(videoId);
+    const visitor = config.INNERTUBE_CONTEXT?.client?.visitorData || config.VISITOR_DATA;
+    const response = await requestPlayer(videoId, webClient(config), visitor, config, signal);
+    if (response.videoDetails?.videoId && response.videoDetails.videoId !== videoId) return null;
+    const fresh = parse(videoId, response);
+    if (!fresh.ok) return fresh;
+    if (failedUrls.includes(fresh.hls)) fresh.hls = null;
+    for (const key of ["progressiveFormats", "videoFormats", "audioFormats"]) {
+      fresh[key] = fresh[key].filter(format => !failedUrls.includes(format.url));
+    }
+    return hasPlaybackSource(fresh) ? fresh : null;
+  }
+
   async function getPlayer(videoId, { skipClients = [], requireMp4 = false } = {}) {
     // Read again on every navigation: account, visitor and video can change
     // without reloading the document on YouTube.
@@ -280,14 +306,7 @@
       visitor = config.INNERTUBE_CONTEXT?.client?.visitorData || config.VISITOR_DATA || visitor;
     }
     const signedIn = hasWebSession(config);
-    const web = {
-      web: true,
-      id: config.INNERTUBE_CONTEXT?.client?.clientName === "MWEB" ? "2" : "1",
-      context: {
-        clientName: "WEB", clientVersion: config.INNERTUBE_CLIENT_VERSION || "2.20260708.00.00",
-        ...config.INNERTUBE_CONTEXT?.client,
-      },
-    };
+    const web = webClient(config);
     let first = null;
     for (const client of signedIn ? [web] : [web, ...CLIENTS]) {
       if (skipClients.includes(client.context.clientName)) continue;
@@ -317,5 +336,5 @@
     return parse(videoId, await requestPlayer(videoId, ios, visitor)).captions;
   }
 
-  globalThis.YLP = Object.assign(globalThis.YLP || {}, { getPlayer, getPageInfo, getLoginState, getAppCaptions, hasPlaybackSource });
+  globalThis.YLP = Object.assign(globalThis.YLP || {}, { getPlayer, getPageInfo, getLoginState, getAppCaptions, hasPlaybackSource, refreshWebPlayback });
 })();

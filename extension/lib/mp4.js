@@ -83,10 +83,15 @@
       const timer = setTimeout(() => controller.abort(new DOMException("Stream request timed out", "TimeoutError")), 30000);
       try {
         const res = await fetch(`${url}&range=${start}-${end}`, { signal: controller.signal, credentials: "omit" });
-        if (!res.ok) throw new Error(`stream request failed (HTTP ${res.status})`);
+        if (!res.ok) {
+          const error = new Error(`stream request failed (HTTP ${res.status})`);
+          error.status = res.status;
+          error.streamUrl = url;
+          throw error;
+        }
         return new Uint8Array(await res.arrayBuffer());
       } catch (e) {
-        if (e.name === "AbortError" || attempt >= 2) throw e;
+        if (e.name === "AbortError" || [401, 403, 410].includes(e.status) || attempt >= 2) throw e;
         await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       } finally {
         clearTimeout(timer);

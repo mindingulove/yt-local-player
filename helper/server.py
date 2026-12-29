@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """On-demand yt-dlp playback. Each tab owns a disposable HLS stream."""
 import atexit
+from bisect import bisect_right
 import fcntl
+import io
+from itertools import accumulate
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +29,10 @@ SESSION_ID = re.compile(r"[a-f0-9-]{36}")
 LANGUAGE = re.compile(r"[A-Za-z0-9-]{1,35}")
 HEIGHTS = {"auto", "144", "240", "360", "480", "720", "1080"}
 ORIGINS = {"https://www.youtube.com", "https://m.youtube.com", "https://youtube.com"}
+VERIFICATION_MESSAGE = "YouTube requires verification for this helper request."
+RATE_LIMIT_MESSAGE = "YouTube is rate-limiting this helper."
+RATE_LIMIT_COOLDOWN = 60
+STREAM_FORBIDDEN = "The media server refused the selected stream (HTTP 403)."
 
 
 def start_directory():
@@ -47,13 +55,16 @@ def start_directory():
 
 
 class Stream:
-    def __init__(self, root):
+    def __init__(self, root, on_rate_limit=None):
         self.folder = Path(tempfile.mkdtemp(dir=root))
         self.ticket = secrets.token_hex(24)
         self.children = []
         self.error = ""
         self.reason = ""
+        self.on_rate_limit = on_rate_limit
         self.finished = False
+        self.playlist_version = None
+        self.segment_ends = []
         self.last_used = time.monotonic()
 
     def start(self, url, height, language, start=0):
@@ -66,6 +77,7 @@ class Stream:
         # metadata. yt-dlp supplies its muxed output to the segmenter on stdout.
         self.offset = start
         self.source_args = [*DOWNLOADER, "--ignore-config", "--no-playlist", "--no-progress",
+                            "--check-formats", "--paths", f"temp:{self.folder}",
                             "--downloader", "ffmpeg", "--ffmpeg-location", FFMPEG,
                             "-f", fmt, "-o", "-", url]
         section = ["--download-sections", f"*{start}-inf"] if start else []
@@ -74,7 +86,8 @@ class Stream:
              "before_dl:%(duration)s", str(self.folder / "duration"), url], stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True)
         self.children.append(reader)
-        threading.Thread(target=self.read_diagnostic, args=(reader.stderr,), daemon=True).start()
+        self.diagnostic = threading.Thread(target=self.read_diagnostic, args=(reader.stderr,), daemon=True)
+        self.diagnostic.start()
         try:
             writer = subprocess.Popen(
                 [FFMPEG, "-nostdin", "-loglevel", "error", "-i", "pipe:0",
@@ -93,10 +106,22 @@ class Stream:
         with pipe:
             for line in pipe:
                 lower = line.lower()
-                if b"sign in" in lower or b"confirm you" in lower:
-                    self.reason = "YouTube requires verification for this helper request."
-                elif b"403 forbidden" in lower or b"http error 403" in lower:
-                    self.reason = "The video server refused the helper request (HTTP 403)."
+                forbidden = b"403 forbidden" in lower or b"http error 403" in lower
+                if re.search(rb"\b429\b", lower) and (b"too many requests" in lower or b"http error 429" in lower):
+                    self.reason = RATE_LIMIT_MESSAGE
+                    if self.on_rate_limit:
+                        self.on_rate_limit()
+                elif self.reason == RATE_LIMIT_MESSAGE:
+                    continue
+                elif b"sign in" in lower or b"confirm you" in lower:
+                    self.reason = VERIFICATION_MESSAGE
+                elif forbidden and (self.folder / "duration").is_file():
+                    # before_dl has run: this refusal occurred after extraction.
+                    self.reason = STREAM_FORBIDDEN
+                elif self.reason == VERIFICATION_MESSAGE:
+                    continue
+                elif forbidden:
+                    self.reason = "YouTube refused the helper's video lookup (HTTP 403)."
                 elif b"requested format" in lower and b"not available" in lower:
                     self.reason = "This video has no playable stream for the selected quality and language."
 
@@ -106,13 +131,37 @@ class Stream:
         if output and reader.poll() is None:
             self.signal_children(signal.SIGTERM)
         source = reader.wait()
+        self.diagnostic.join()
         if source or output or not (self.folder / "index.m3u8").is_file():
             self.error = self.reason or "The helper could not stream this video in the selected format."
         self.finished = True
 
-    def status(self, base):
+    def refresh_playlist(self):
+        playlist = self.folder / "index.m3u8"
+        version = playlist.stat().st_mtime_ns
+        if version != self.playlist_version:
+            # FFmpeg publishes complete EVENT playlists by atomic rename.
+            self.playlist_header, *self.segments = playlist.read_text().split("#EXTINF:")
+            self.segment_ends = list(accumulate(float(s.split(",", 1)[0]) for s in self.segments))
+            self.playlist_version = version
+
+    def playlist_from(self, index):
+        self.refresh_playlist()
+        if index >= len(self.segment_ends):
+            raise FileNotFoundError
+        header = re.sub(r"#EXT-X-MEDIA-SEQUENCE:\d+", f"#EXT-X-MEDIA-SEQUENCE:{index}", self.playlist_header)
+        header += "#EXT-X-START:TIME-OFFSET=0,PRECISE=YES\n"
+        return (header + "".join("#EXTINF:" + part for part in self.segments[index:])).encode()
+
+    def status(self, base, at=None):
         self.last_used = time.monotonic()
         if self.error:
+            if self.error == STREAM_FORBIDDEN:
+                return {"state": "error", "code": "stream_forbidden", "error": self.error}
+            if self.error == VERIFICATION_MESSAGE:
+                return {"state": "error", "code": "verification_required", "error": self.error}
+            if self.error == RATE_LIMIT_MESSAGE:
+                return {"state": "error", "code": "rate_limited", "error": self.error}
             return {"state": "error", "error": self.error}
         result = {"state": "ready" if self.finished else "downloading"}
         try:
@@ -121,8 +170,18 @@ class Stream:
                 result["duration"] = duration
         except (OSError, ValueError, IndexError):
             pass
-        if (self.folder / "index.m3u8").is_file():
+        playlist = self.folder / "index.m3u8"
+        if playlist.is_file():
+            self.refresh_playlist()
+            result["preparedThrough"] = self.segment_ends[-1] if self.segment_ends else 0
             result["mediaUrl"] = f"{base}/media/{self.ticket}/index.m3u8"
+            if at is not None and at >= self.offset:
+                index = bisect_right(self.segment_ends, at - self.offset)
+                if index < len(self.segment_ends):
+                    result["window"] = {
+                        "url": f"{base}/media/{self.ticket}/from{index}.m3u8",
+                        "offset": self.offset + (self.segment_ends[index - 1] if index else 0),
+                    }
         if self.finished:
             result["saveUrl"] = f"{base}/media/{self.ticket}/save.mp4"
         return result
@@ -155,7 +214,12 @@ class PlayerServer(ThreadingHTTPServer):
         self.secret = secrets.token_hex(32) if BUNDLED else None
         self.sessions = {}
         self.lock = threading.Lock()
+        self.retry_at = 0
         atexit.register(self.cleanup)
+
+    def on_rate_limit(self):
+        with self.lock:
+            self.retry_at = time.monotonic() + RATE_LIMIT_COOLDOWN
 
     def cleanup(self):
         with self.lock:
@@ -233,20 +297,32 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply({"error": "Invalid start time"}, 400)
                     if not VIDEO_ID.fullmatch(vid) or height not in HEIGHTS or (lang and not LANGUAGE.fullmatch(lang)):
                         return self.reply({"error": "Invalid stream selection"}, 400)
-                    stream = Stream(self.server.root)
+                    remaining = math.ceil(self.server.retry_at - time.monotonic())
+                    if remaining > 0:
+                        return self.reply({"state": "error", "code": "rate_limited",
+                            "error": f"{RATE_LIMIT_MESSAGE} Try again in {remaining}s."})
+                    stream = Stream(self.server.root, self.server.on_rate_limit)
                     try:
                         stream.start(f"https://www.youtube.com/watch?v={vid}", height, lang, int(start))
                     except (OSError, TypeError) as error:
                         stream.close()
                         return self.reply({"state": "error", "error": str(error)})
                     self.server.sessions[key] = stream
-                result = stream.status(f"http://127.0.0.1:{self.server.server_port}") if stream else {"state": "none"}
+                at = args.get("at", [None])[0]
+                if at is not None and not re.fullmatch(r"[0-9]{1,10}", at):
+                    return self.reply({"error": "Invalid position"}, 400)
+                result = stream.status(f"http://127.0.0.1:{self.server.server_port}",
+                                       int(at) / 1000 if at is not None else None) if stream else {"state": "none"}
+                if result.get("code") == "rate_limited":
+                    remaining = math.ceil(self.server.retry_at - time.monotonic())
+                    if remaining > 0:
+                        result["error"] = f"{RATE_LIMIT_MESSAGE} Try again in {remaining}s."
             else:
                 return self.reply({"error": "Unknown endpoint"}, 404)
         self.reply(result)
 
     def media(self, path):
-        match = re.fullmatch(r"/media/([0-9a-f]{48})/(index\.m3u8|part[0-9]{8}\.ts|save\.mp4)", path)
+        match = re.fullmatch(r"/media/([0-9a-f]{48})/(index\.m3u8|from[0-9]{1,8}\.m3u8|part[0-9]{8}\.ts|save\.mp4)", path)
         if not match:
             return self.reply({"error": "Unknown media"}, 404)
         ticket, name = match.groups()
@@ -272,8 +348,13 @@ class Handler(BaseHTTPRequestHandler):
                 stream.children.append(export)
                 handle = export.stdout
             try:
-                if name != "save.mp4":
+                if name.startswith("from"):
+                    data = stream.playlist_from(int(name[4:-5]))
+                    handle = io.BytesIO(data)
+                    length = len(data)
+                elif name != "save.mp4":
                     handle = (stream.folder / name).open("rb")
+                    length = os.fstat(handle.fileno()).st_size
             except FileNotFoundError:
                 return self.reply({"error": "Expired media"}, 404)
             stream.last_used = time.monotonic()
@@ -282,8 +363,8 @@ class Handler(BaseHTTPRequestHandler):
             self.cors()
             self.send_header("Cache-Control", "no-store")
             if name != "save.mp4":
-                self.send_header("Content-Length", str(os.fstat(handle.fileno()).st_size))
-            media_type = {"index.m3u8": "application/vnd.apple.mpegurl", "save.mp4": "video/mp4"}.get(name, "video/mp2t")
+                self.send_header("Content-Length", str(length))
+            media_type = "application/vnd.apple.mpegurl" if name.endswith(".m3u8") else ("video/mp4" if name == "save.mp4" else "video/mp2t")
             self.send_header("Content-Type", media_type)
             if name == "save.mp4":
                 self.send_header("Content-Disposition", 'attachment; filename="video.mp4"')

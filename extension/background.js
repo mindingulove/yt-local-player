@@ -53,18 +53,20 @@ async function getDislikes(videoId) {
 // Safari starts the executable embedded in its signed extension on first use.
 let nativeEndpoint;
 const sessionPattern = "[a-f0-9-]{36}";
-const helperPath = new RegExp(`^/(?:ping|(?:release|status)\\?session=${sessionPattern}|prepare\\?session=${sessionPattern}&v=[\\w-]{11}&height=(?:auto|144|240|360|480|720|1080)&lang=[a-zA-Z0-9-]{0,35}(?:&start=[0-9]{1,7})?)$`);
+const helperPath = new RegExp(`^/(?:ping|release\\?session=${sessionPattern}|status\\?session=${sessionPattern}(?:&at=[0-9]{1,10})?|prepare\\?session=${sessionPattern}&v=[\\w-]{11}&height=(?:auto|144|240|360|480|720|1080)&lang=[a-zA-Z0-9-]{0,35}(?:&start=[0-9]{1,7})?)$`);
 const tabSessions = new Map();
 const preparing = new Map();
 async function helperRequest(path) {
   if (!helperPath.test(path)) return { state: "error", error: "Invalid helper request." };
   const bundled = browser.runtime.getURL("").startsWith("safari-web-extension:");
+  let connecting;
   try {
     let base = HELPER;
     const headers = { "X-YLP-Helper": "extension" };
     if (bundled) {
       nativeEndpoint ??= browser.runtime.sendNativeMessage("application.id", { type: "startHelper" });
-      const endpoint = await nativeEndpoint;
+      connecting = nativeEndpoint;
+      const endpoint = await connecting;
       if (!(endpoint?.port > 0 && endpoint.port <= 65535 && /^[a-f0-9]{64}$/.test(endpoint.token))) {
         throw new Error(endpoint?.error || "Safari could not start the bundled helper.");
       }
@@ -72,10 +74,15 @@ async function helperRequest(path) {
       headers["X-YLP-Helper"] = endpoint.token;
     }
     const res = await fetch(base + path, { headers, credentials: "omit", redirect: "error", signal: AbortSignal.timeout(6000) });
-    if (!res.ok) throw new Error(`Local helper returned HTTP ${res.status}.`);
+    if (!res.ok) {
+      const error = `Local helper returned HTTP ${res.status}.`;
+      // A restarted bundled helper can have a new port and token.
+      if (bundled && res.status === 403 || res.status >= 500) throw new Error(error);
+      return { state: "error", error };
+    }
     return await res.json();
   } catch (e) {
-    nativeEndpoint = undefined;
+    if (nativeEndpoint === connecting) nativeEndpoint = undefined;
     return { state: "offline", error: String(e.message || e) };
   }
 }

@@ -7,7 +7,6 @@
 (() => {
   let settings = {
     enabled: true,
-    source: globalThis.browser?.runtime?.getURL?.("").startsWith("safari-web-extension:") ? "helper" : "browser",
     quality: "auto",
     captions: "off",
     hideAds: true,
@@ -26,6 +25,7 @@
   let saveAbort = null;
   let pollTimer = null;
   let suppressTimer = null;
+  let nativeVideoId = null;
   const previousMute = new WeakMap();
   function muteNative(video) {
     if (!previousMute.has(video)) previousMute.set(video, { muted: video.muted, defaultMuted: video.defaultMuted });
@@ -56,6 +56,24 @@
   function videoIdFromUrl() {
     if (location.pathname !== "/watch") return null;
     return new URLSearchParams(location.search).get("v");
+  }
+
+  // Consume a one-time handoff before the page starts its player. Keeping the
+  // clean URL in history lets reloads and shared links use the selected source.
+  function consumePlayerSwitch() {
+    const url = new URL(location.href);
+    if (!url.searchParams.has("ylp-native")) return;
+    const id = videoIdFromUrl();
+    if (url.searchParams.get("ylp-native") === id) nativeVideoId = id;
+    url.searchParams.delete("ylp-native");
+    history.replaceState(history.state, "", url.href);
+  }
+
+  function extensionVideoId() {
+    const id = videoIdFromUrl();
+    if (nativeVideoId === id) return null;
+    nativeVideoId = null;
+    return id;
   }
 
   // Last position per video, so reopening a video resumes where you left off.
@@ -121,7 +139,7 @@
 
   function onAnyPlay(e) {
     const t = e.target;
-    if ((overlay || (settings.enabled && videoIdFromUrl())) && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
+    if ((overlay || (settings.enabled && extensionVideoId())) && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
       muteNative(t);
       t.pause();
     }
@@ -191,7 +209,7 @@
   }
 
   function playerPosition() {
-    return (overlay?.helperOffset || 0) + (overlay?.video.currentTime || 0);
+    return overlay?.pendingSeek?.time ?? overlay?.helperTarget ?? ((overlay?.helperOffset || 0) + (overlay?.video.currentTime || 0));
   }
 
   function playerDuration() {
@@ -203,21 +221,49 @@
     return (overlay.helperOffset || 0) + Math.max(v.currentTime || 0, end, Number.isFinite(v.duration) ? v.duration : 0);
   }
 
-  function seekPlayer(seconds) {
+  async function seekPlayer(seconds) {
     if (!overlay || !Number.isFinite(seconds)) return;
-    const v = overlay.video;
+    const player = overlay;
+    player.pendingSeek = null;
+    const v = player.video;
     const total = playerDuration();
     const target = Math.max(0, total ? Math.min(seconds, total - 0.1) : seconds);
     if (!overlay.helperMode) { v.currentTime = target; return; }
     const local = target - (overlay.helperOffset || 0);
-    for (let i = 0; i < v.seekable.length; i++) {
+    for (let i = 0; overlay.helperPlaying && i < v.seekable.length; i++) {
       if (v.seekable.start(i) <= local && local <= v.seekable.end(i)) {
         v.currentTime = local;
         return;
       }
     }
-    // Start the downloader at the chosen position when Safari lacks that range.
-    playViaHelper(currentId, target);
+    savePosition(currentId, target, total);
+    const session = player.helperSession;
+    const request = player.pendingSeek = { time: target };
+    const active = () => overlay === player && player.pendingSeek === request && player.helperSession === session;
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!active()) return;
+    if (session && player.prepareSent && target >= player.streamStart) {
+      const state = await helper(`/status?session=${session}&at=${Math.floor(target * 1000)}`).catch(() => null);
+      if (!active()) return;
+      if (!state || state.state === "offline") {
+        player.pendingSeek = null;
+        showToast("Local helper unavailable. Try seeking again.");
+        return;
+      }
+      if (state.state === "error" && state.code) {
+        player.pendingSeek = null;
+        showToast(state.error);
+        return;
+      }
+      if (state.window) {
+        const paused = player.helperPlaying ? v.paused : player.helperPaused;
+        player.pendingSeek = null;
+        attachHelperMedia(player, state.window.url, state.window.offset, target, paused);
+        return;
+      }
+    }
+    player.pendingSeek = null;
+    return playViaHelper(currentId, target);
   }
 
   function buildOverlay() {
@@ -227,7 +273,7 @@
     video.addEventListener("timeupdate", checkSponsorSkip);
     let lastSave = 0;
     video.addEventListener("timeupdate", () => {
-      if (Date.now() - lastSave < 3000 || !currentId) return;
+      if (Date.now() - lastSave < 3000 || !currentId || !video.readyState || video.seeking) return;
       lastSave = Date.now();
       if (overlay?.video === video) savePosition(currentId, playerPosition(), playerDuration());
     });
@@ -269,7 +315,7 @@
 
   function signInUrl(switchAccount = false) {
     const next = new URL(location.href);
-    const at = Math.floor(overlay?.video?.currentTime || startTimeFromUrl());
+    const at = Math.floor(playerPosition() || overlay?.resumeState?.at || startTimeFromUrl());
     if (at > 0) next.searchParams.set("t", at + "s");
     const signin = new URL("/signin", next.origin);
     signin.searchParams.set("next", next.pathname + next.search);
@@ -314,6 +360,16 @@
     }
   }
 
+  function useYouTubePlayer() {
+    const url = new URL("/watch", location.origin);
+    if (currentId === videoIdFromUrl()) url.search = location.search;
+    url.searchParams.set("v", currentId);
+    url.searchParams.set("ylp-native", currentId);
+    const at = Math.floor(playerPosition() || overlay.resumeState?.at || startTimeFromUrl());
+    if (at > 0) url.searchParams.set("t", at + "s");
+    location.assign(url.href);
+  }
+
   const btnRetry = () => button("Retry", retryPlayer);
   const btnHelper = () =>
     button("Try local helper", () => {
@@ -338,7 +394,7 @@
     setStatus(
       h("div", {}, title),
       detail ? h("pre", {}, detail) : null,
-      h("div", { class: "ylp-buttons" }, ...buttons)
+      h("div", { class: "ylp-buttons" }, ...buttons, button("Use YouTube player", useYouTubePlayer))
     );
   }
 
@@ -453,6 +509,45 @@
     overlay.controls.setAvailable(true);
   }
 
+  // An advancing audio clock doesn't guarantee WebKit has presented video.
+  // If startup stalls on one frame, nudge within buffered media only once.
+  function watchFirstFrames(player) {
+    const video = player.video;
+    if (!video.requestVideoFrameCallback) return;
+    let firstFrame, clockStart, frameId;
+    function stop() {
+      if (frameId != null) video.cancelVideoFrameCallback(frameId);
+      video.removeEventListener("loadeddata", start);
+      video.removeEventListener("timeupdate", check);
+    }
+    function start() {
+      frameId = video.requestVideoFrameCallback(frame);
+      video.addEventListener("timeupdate", check);
+    }
+    function frame(_, metadata) {
+      if (firstFrame != null && metadata.mediaTime !== firstFrame) return stop();
+      firstFrame = metadata.mediaTime;
+      frameId = video.requestVideoFrameCallback(frame);
+    }
+    function check() {
+      if (video.paused || video.seeking || document.hidden) { clockStart = undefined; return; }
+      const now = video.currentTime;
+      if (clockStart == null || now < clockStart) clockStart = now;
+      if (now - clockStart < 1) return;
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (video.buffered.start(i) <= now && now + 0.05 < video.buffered.end(i)) {
+          stop();
+          video.currentTime = now + 0.05;
+          return;
+        }
+      }
+    }
+    if (video.readyState >= 2) start();
+    else video.addEventListener("loadeddata", start, { once: true });
+    const cancel = player.cancelPlayback;
+    player.cancelPlayback = () => { stop(); cancel?.(); };
+  }
+
   // Request playback immediately; restore the position when metadata arrives.
   function resumeAt(at, paused) {
     const video = overlay.video;
@@ -494,29 +589,55 @@
     else if (!paused) play();
   }
 
-  async function explainMediaFailure(video, error) {
+  function mediaResponseStatus(video, error) {
+    if (error?.status) return error.status;
+    const source = video.currentSrc || video.src;
+    if (!source || !source.startsWith("https://")) return 0;
+    const entry = performance.getEntriesByName(source).filter(e => e.initiatorType === "video").at(-1);
+    return entry?.responseStatus || 0;
+  }
+
+  function explainMediaFailure(video, error) {
+    const status = mediaResponseStatus(video, error);
+    if (status >= 400) return "The video server returned HTTP " + status + ".";
     const descriptions = {
       1: "Playback was interrupted.",
       2: "The network connection to the video failed.",
       3: "The browser couldn’t decode the video.",
       4: "The browser couldn’t open this media source.",
     };
-    const code = error?.code;
-    const detail = descriptions[code] ? descriptions[code] + " (media error " + code + ")" : error?.message || "The stream did not start.";
-    const source = video.currentSrc || video.src;
-    if (!source || !/^https:\/\//.test(source)) return detail;
-    const status = performance.getEntriesByName(source).findLast?.(entry => entry.responseStatus >= 400)?.responseStatus;
-    if (status) return "The video server returned HTTP " + status + ".";
-    if (!descriptions[code] || !/(^|\.)googlevideo\.com$/.test(new URL(source).hostname)) return detail;
-    try {
-      // A media element often conceals HTTP status. Inspect only the response
-      // headers for that same media URL; never include it in UI or logs.
-      const response = await fetch(source, { method: "HEAD", credentials: "same-origin", signal: AbortSignal.timeout(3500) });
-      if (response.status === 401 || response.status === 403 || response.status === 410) {
-        return "The video server declined the stream URL supplied by this page (HTTP " + response.status + ").";
+    return descriptions[error?.code] ? descriptions[error.code] + " (media error " + error.code + ")" : error?.message || "The stream did not start.";
+  }
+
+  async function handleStreamFailure(error, urls, resume) {
+    const player = overlay;
+    const detail = explainMediaFailure(player.video, error);
+    const status = mediaResponseStatus(player.video, error);
+    // Safari can conceal the HTTP status behind a generic media error.
+    if (!player.refreshedStream && ([401, 403, 410].includes(status) ||
+        (!status && [2, 4].includes(error?.code)))) {
+      player.refreshedStream = true;
+      const token = ++playToken;
+      player.cancelPlayback?.();
+      dash?.destroy();
+      dash = null;
+      player.hls?.destroy();
+      player.hls = null;
+      setStatus(h("div", {}, "Refreshing the stream from YouTube…"));
+      try {
+        const fresh = await YLP.refreshWebPlayback(currentId, urls, player.lookupAbort.signal);
+        if (token !== playToken || player !== overlay) return;
+        if (fresh) {
+          player.triedHls = false;
+          player.resumeState = resume;
+          player.infoPromise = Promise.resolve(fresh);
+          return playInBrowser(currentId);
+        }
+      } catch {
+        if (token !== playToken || player !== overlay) return;
       }
-    } catch { /* Safari can also withhold cross-origin response headers. */ }
-    return detail;
+    } else if (!player.refreshedStream && tryNextClient(resume)) return;
+    showError("Playback failed.", detail, btnRetry(), btnHelper());
   }
 
   // Some native HLS/MSE failures never emit an error. Bound startup and
@@ -528,9 +649,9 @@
       clearTimeout(timer);
       video.removeEventListener("error", failed);
     };
-    const failed = () => {
+    const failed = (event) => {
       stop();
-      if (token === playToken && overlay?.video === video) fail(video.error || new Error("The stream did not start."));
+      if (token === playToken && overlay?.video === video) fail(event?.detail?.status ? event.detail : video.error || new Error("The stream did not start."));
     };
     const check = () => {
       if (token !== playToken || overlay?.video !== video) return stop();
@@ -675,7 +796,7 @@
         ];
         const fixed = fixedFormats.find((f) => f.height === q) || fixedFormats[0];
         if (fixed) applyQuality(fixed.height, initial, true, { at: video.currentTime || at, paused });
-        else if (!tryNextClient({ at: video.currentTime || at, paused })) showError("Couldn't play this video.", e.message || "The HLS stream could not be opened.", btnRetry());
+        else handleStreamFailure(e, [info.hls, hlsVariant?.uri], { at: video.currentTime || at, paused });
       });
       // A variant with AUDIO="..." can be video-only: its audio URI lives
       // in the master. Keep that master in hls.js when fixing its resolution.
@@ -699,7 +820,9 @@
         hls.on(Hls.Events.ERROR, (_e, data) => {
           // A rejected signed stream will not recover by retrying its segments.
           // hls.js initially reports HTTP 403 as nonfatal and may retry for a minute.
-          if ((data.fatal || data.response?.code === 403) && token === playToken && overlay) video.dispatchEvent(new Event("error"));
+          if ((data.fatal || data.response?.code === 403) && token === playToken && overlay) {
+            video.dispatchEvent(new CustomEvent("error", { detail: { status: data.response?.code } }));
+          }
         });
         hls.loadSource(info.hls);
         hls.attachMedia(video);
@@ -717,9 +840,9 @@
           overlay.triedHls = true;
           return applyQuality("auto", initial, false, { at: video.currentTime || at, paused });
         }
-        if (tryNextClient({ at: video.currentTime || at, paused })) return;
-        const detail = await explainMediaFailure(video, e);
-        if (token === playToken && overlay?.video === video) showError("Playback failed.", detail, btnRetry(), btnHelper());
+        const urls = e?.streamUrl ? [e.streamUrl] : vf && af ? [vf.url, af.url] : [file?.url];
+        if (overlay.triedHls) urls.push(info.hls);
+        return handleStreamFailure(e, urls, { at: video.currentTime || at, paused });
       };
       watchPlayback(video, token, fail);
       const file = info.progressiveFormats?.find((f) => f.height === q);
@@ -897,6 +1020,8 @@
   }
 
   async function applyCaptions(track) {
+    const player = overlay;
+    const offset = player.helperOffset || 0;
     const video = overlay.video;
     overlay.caption = track;
     overlay.controls.setCaptionsOn(!!track);
@@ -913,6 +1038,7 @@
         // YouTube's VTT pins cues to the left ("align:start position:0%");
         // drop cue settings so Safari centres them like YouTube does.
         const vtt = (await captionText(track)).replace(/^(\d[\d:.]* --> [\d:.]+).*$/gm, "$1");
+        if (player !== overlay || offset !== (player.helperOffset || 0)) return;
         const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
         el = h("track", { kind: "subtitles", label: track.name, srclang: track.lang, src: url });
         // Lift cues a few lines so they sit above our control bar.
@@ -921,9 +1047,12 @@
         el.addEventListener("load", () => {
           const cues = [...(el.track.cues || [])];
           cues.forEach((cue, i) => {
-            cue.line = -3;
             const next = cues[i + 1];
-            if (next && next.startTime > cue.startTime && cue.endTime > next.startTime) cue.endTime = next.startTime;
+            const end = next && next.startTime > cue.startTime ? Math.min(cue.endTime, next.startTime) : cue.endTime;
+            if (end <= offset) return el.track.removeCue(cue);
+            cue.line = -3;
+            cue.startTime = Math.max(0, cue.startTime - offset);
+            cue.endTime = end - offset;
           });
         });
         overlay.trackEls.set(track.url, el);
@@ -1067,28 +1196,74 @@
   // ---- local yt-dlp helper source ----------------------------------------
 
   function releaseHelper(player) {
-    if (!player?.helperSession) return;
+    if (!player) return;
     const session = player.helperSession;
     player.helperSession = null;
-    return helper(`/release?session=${session}`).catch(() => {});
+    if (session && player.prepareSent) {
+      player.prepareSent = false;
+      player.releasePending = Promise.resolve(player.releasePending)
+        .then(() => helper(`/release?session=${session}`)).catch(() => {});
+    }
+    return player.releasePending;
   }
 
-  async function playViaHelper(id, targetTime) {
-    const player = overlay;
-    const video = player.video;
-    const at = targetTime ?? (player.helperPlaying ? playerPosition() : startTimeFromUrl());
-    const paused = player.helperPlaying && video.paused;
-    const released = releaseHelper(player);
-    clearTimeout(pollTimer);
+  function setHelperOffset(player, offset) {
+    if (offset !== player.helperOffset && player.trackEls) {
+      for (const el of player.trackEls.values()) {
+        el.remove();
+        URL.revokeObjectURL(el.src);
+      }
+      player.trackEls.clear();
+    }
+    player.helperOffset = offset;
+  }
+
+  function attachHelperMedia(player, url, offset, target, paused) {
+    playToken++;
     player.cancelPlayback?.();
+    player.cancelPlayback = null;
     player.hls?.destroy();
     player.hls = null;
+    setHelperOffset(player, offset);
+    player.helperPlaying = true;
+    player.helperTarget = null;
+    const video = player.video;
+    showVideo();
+    if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = url;
+    else if (globalThis.Hls?.isSupported()) {
+      player.hls = new Hls();
+      player.hls.loadSource(url);
+      player.hls.attachMedia(video);
+    } else throw new Error("This browser cannot play HLS.");
+    watchFirstFrames(player);
+    resumeAt(Math.max(0, target - offset), paused);
+    if (preferredCaption()) applyCaptions(preferredCaption());
+  }
+
+  async function playViaHelper(id, targetTime, options = {}) {
+    const player = overlay;
+    const video = player.video;
+    const at = targetTime ?? (player.helperTarget ?? (player.helperPlaying ? playerPosition() : startTimeFromUrl()));
+    const paused = options.paused ?? (player.helperPlaying ? video.paused : player.helperPaused ?? false);
+    const quality = options.quality ?? settings.quality;
+    const offset = options.fromBeginning ? 0 : Math.max(0, Math.floor(at));
+    const released = releaseHelper(player);
+    clearTimeout(pollTimer);
+    playToken++;
+    player.cancelPlayback?.();
+    player.cancelPlayback = null;
+    player.hls?.destroy();
+    player.hls = null;
+    player.helperPlaying = false;
+    player.helperTarget = at;
+    player.pendingSeek = null;
+    player.streamStart = offset;
+    setHelperOffset(player, offset);
+    player.helperPaused = paused;
     video.pause();
     video.removeAttribute("src");
     video.load();
-    player.helperOffset = Math.max(0, Math.floor(at || 0));
     player.helperMode = true;
-    player.helperPlaying = false;
     player.helperSaveUrl = null;
     const session = crypto.randomUUID();
     player.helperSession = session;
@@ -1096,17 +1271,48 @@
     buildToolbar();
     player.controls.setStoryboard(info.storyboard);
     player.controls.refreshTimeline();
-    setStatus(h("div", {}, "Starting local stream…"));
-    await released;
-    if (!active()) return;
+    let lastMessage;
+    function waiting(message) {
+      if (player.helperPlaying || message === lastMessage) return;
+      lastMessage = message;
+      setStatus(h("div", {}, message), button("Use YouTube player", useYouTubePlayer));
+    }
+    waiting(options.lowerQuality ? "Higher stream refused. Trying up to 480p…" : "Connecting to local helper…");
     const audio = info.audioTracks?.find((t) => t.id === player.audioTrackId);
-    const args = new URLSearchParams({ session, v: id, height: settings.quality, lang: audio?.lang || "", start: String(player.helperOffset) });
+    const args = new URLSearchParams({ session, v: id, height: quality, lang: audio?.lang || "", start: String(offset) });
+    const prepare = `/prepare?${args}`;
+    const status = `/status?session=${session}`;
+    let reconnectDelay = 500;
 
     async function update(path) {
       if (!active()) return;
+      if (path === prepare) player.prepareSent = true;
+      let state;
       try {
-        const state = await helper(path);
-        if (!active()) return;
+        state = await helper(path);
+      } catch {
+        // The extension background can still be starting when a watch page opens.
+      }
+      if (!active()) return;
+      if (!state || state.state === "offline") {
+        waiting("Waiting for local helper to connect…");
+        // Repeating prepare with the same session also covers a lost reply.
+        pollTimer = setTimeout(() => update(path), reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+        return;
+      }
+      reconnectDelay = 500;
+      if (path === status && state.state === "none") {
+        if (player.helperPlaying) return playViaHelper(id, playerPosition(), { ...options, paused: video.paused });
+        return update(prepare);
+      }
+      try {
+        if (state?.state === "error" && state.code === "stream_forbidden" &&
+            (quality === "auto" || Number(quality) > 480)) {
+          return playViaHelper(id, player.helperPlaying ? playerPosition() : at, {
+            ...options, quality: 480, lowerQuality: true, paused: player.helperPlaying ? video.paused : paused,
+          });
+        }
         if (!["downloading", "ready"].includes(state?.state)) {
           throw new Error(state?.error || "The local stream expired.");
         }
@@ -1114,31 +1320,37 @@
           player.helperDuration = state.duration;
           player.controls.refreshTimeline();
         }
-        if (state.mediaUrl && !player.helperPlaying) {
-          player.helperPlaying = true;
-          if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = state.mediaUrl;
-          else if (globalThis.Hls?.isSupported()) {
-            player.hls = new Hls();
-            player.hls.loadSource(state.mediaUrl);
-            player.hls.attachMedia(video);
-          } else throw new Error("This browser cannot play HLS.");
-          showVideo();
-          resumeAt(Math.max(0, at - player.helperOffset), paused);
-          if (preferredCaption()) applyCaptions(preferredCaption());
+        if (!state.mediaUrl) waiting(state.duration > 0 ? "Waiting for first video segment…" : "Finding a playable format…");
+        const local = at - offset;
+        const positionReady = !options.fromBeginning || state.state === "ready" || state.preparedThrough > local + 2;
+        if (state.mediaUrl && !positionReady) waiting("Preparing selected position…");
+        if (state.mediaUrl && positionReady && !player.helperPlaying) {
+          lastMessage = null;
+          attachHelperMedia(player, state.mediaUrl, offset, at, paused);
+          if (options.lowerQuality) showToast("Higher stream returned HTTP 403. Playing at up to 480p.");
         }
         if (state.saveUrl && !player.helperSaveUrl) {
           player.helperSaveUrl = state.saveUrl;
           renderSaveButton();
         }
         // Renew the lease while paused as well as while playing.
-        pollTimer = setTimeout(() => update(`/status?session=${session}`), state.state === "ready" ? 15000 : 600);
+        pollTimer = setTimeout(() => update(status), state.state === "ready" ? 15000 : 600);
       } catch (error) {
         if (!active()) return;
+        const position = player.helperPlaying ? playerPosition() : at;
+        const wasPaused = player.helperPlaying ? video.paused : paused;
         releaseHelper(player);
-        showError("Local playback stopped.", String(error.message || error), btnRetry());
+        player.helperPlaying = false;
+        video.pause();
+        const buttons = [button("Retry", () => playViaHelper(id, position, { paused: wasPaused }))];
+        if (offset && state?.code === "stream_forbidden") {
+          buttons.push(button("Load from beginning", () => playViaHelper(id, position, { fromBeginning: true, paused: wasPaused })));
+        }
+        showError("Local playback stopped.", String(error.message || error), ...buttons);
       }
     }
-    await update(`/prepare?${args}`);
+    await released;
+    if (active()) await update(prepare);
   }
 
   // ---- lifecycle ------------------------------------------------------------
@@ -1153,13 +1365,11 @@
     mark("playerFound");
     overlay = buildOverlay();
     overlay.lookupAbort = new AbortController();
-    const infoPromise = settings.source === "helper" ? null : YLP.getWasmPlayer(id, overlay.lookupAbort.signal);
-    overlay.infoPromise = infoPromise;
     const thumb = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-    overlay.video.poster = thumb;
-    overlay.root.style.backgroundImage = `url("${thumb}")`;
+    overlay.root.style.setProperty("--ylp-thumbnail", `url("${thumb}")`);
     loadSponsorSegments(id);
-    overlay.video.addEventListener("error", () => {
+    overlay.video.addEventListener("error", (event) => {
+      if (event.target !== overlay?.video) return;
       // HLS errors are handled by playInBrowser's fallback to DASH.
       if (overlay?.helperPlaying && overlay.video.error) {
         showError("Safari couldn't play this video.", overlay.video.error.message, btnRetry());
@@ -1182,12 +1392,9 @@
       placeToolbar();
       p?.classList.add("ylp-active");
     }, 300);
-    if (settings.source === "helper") {
-      const broadcast = info;
-      if (token !== playToken || id !== currentId) return;
-      if (broadcast?.isLive || broadcast?.isUpcoming) return showError("Live downloads are unavailable.", "", btnRetry());
-      playViaHelper(id);
-    } else playInBrowser(id);
+    if (token !== playToken || id !== currentId) return;
+    if (info.isLive || info.isUpcoming) return showError("Live downloads are unavailable.", "", btnRetry());
+    playViaHelper(id);
   }
 
   function waitFor(fn) {
@@ -1544,7 +1751,7 @@
     if (docEl.dataset.ylpInstance !== INSTANCE) return;
     trackNavigation();
     if (redirectShorts()) return;
-    const id = settings.enabled ? videoIdFromUrl() : null;
+    const id = settings.enabled ? extensionVideoId() : null;
     docEl.classList.toggle("ylp-watch", !!id);
     if (overlay?.mini) {
       if (id === currentId) {
@@ -1663,6 +1870,7 @@
   // after Google sign-in. Start a fresh lookup with the current session.
   function onPageShow(event) {
     if (event.persisted && docEl.dataset.ylpInstance === INSTANCE && videoIdFromUrl()) {
+      nativeVideoId = null;
       teardown();
       onNavigate();
     }
@@ -1703,6 +1911,7 @@
   // Only one copy of this script may run per page. When Safari injects an
   // updated extension into an open tab, the old copy keeps running; two copies
   // would each mute and pause the other's player. The newest copy wins.
+  consumePlayerSwitch();
   const INSTANCE = Math.random().toString(36).slice(2);
   const docEl = document.documentElement;
   docEl.dataset.ylpInstance = INSTANCE;
@@ -1747,7 +1956,8 @@
     if (changes.returnDislike) loadDislikes();
     if ((changes.sponsorBlock || changes.sbCategories || changes.sbExtras) && overlay && currentId) loadSponsorSegments(currentId);
     // Quality/caption changes are applied live by the toolbar; only restart for these.
-    if (changes.enabled || changes.source) {
+    if (changes.enabled) {
+      nativeVideoId = null;
       teardown();
       onNavigate();
     }

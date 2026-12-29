@@ -30,10 +30,16 @@ function player(video = new Video(), extra = {}) {
     showToast = (...args) => toasts.push(args);
     tryNextClient = (resume) => { clients.push(resume); return true; };
     currentId = 'video';
-    overlay = { video };
+    overlay = { video, lookupAbort: new AbortController() };
     info = { hls: 'https://media.invalid/master', videoFormats: [], audioFormats: [] };
     globalThis.app = {
       resumeAt, applyQuality, onAnyPlay,
+      observeRefresh(events) {
+        setStatus = () => {};
+        h = (_tag, _props, label) => label;
+        showError = (title, detail) => events.push([title, detail]);
+        playInBrowser = async () => events.push([await overlay.infoPromise, overlay.resumeState]);
+      },
       lookup: (initial, events) => {
         h = (tag, props, label) => label;
         mark = setStatus = () => {};
@@ -53,7 +59,7 @@ function player(video = new Video(), extra = {}) {
   })();`;
   const document = { hidden: false };
   const context = vm.createContext({
-    URLSearchParams, Event, console,
+    URLSearchParams, Event, CustomEvent, AbortController, performance, console,
     video, document, toasts, clients,
     location: { pathname: '/watch', search: '?v=video' }, sessionStorage: { getItem: () => '{}' },
     setTimeout: (fn) => { timers.set(++serial, fn); return serial; },
@@ -285,10 +291,21 @@ test('an HLS segment rejected with HTTP 403 advances immediately even when hls.j
     attachMedia() {} loadSource() {} destroy() {}
   }
   const app = player(new Video(), { Hls });
+  const events = [];
+  app.observeRefresh(events);
+  let refreshes = 0;
+  app.context.YLP.refreshWebPlayback = async (_id, urls) => {
+    refreshes++;
+    assert.deepEqual(Array.from(urls).filter(Boolean), ['https://media.invalid/master']);
+    return null;
+  };
   app.video.canPlayType = () => '';
   await app.applyQuality('auto', true);
   hls.error(null, { fatal: false, response: { code: 403 } });
-  assert.equal(app.clients.length, 1);
+  await flush();
+  assert.equal(refreshes, 1);
+  assert.deepEqual(Array.from(events[0]), ['Playback failed.', 'The video server returned HTTP 403.']);
+  assert.equal(app.clients.length, 0);
   assert.equal(app.timers.size, 0);
 });
 
@@ -332,12 +349,15 @@ test('media failures retain the browser code or server refusal without displayin
   code = code.slice(0, code.indexOf('  // Only one copy of this script')) + '\nglobalThis.explain = explainMediaFailure; })();';
   const context = vm.createContext({
     URL, AbortSignal,
-    performance: { getEntriesByName: () => [] },
-    fetch: async () => ({ status: 403 }),
+    performance: { getEntriesByName: () => [{ initiatorType: 'fetch', responseStatus: 403 }] },
+    fetch: () => assert.fail('diagnostics must not probe the media URL'),
   });
   vm.runInContext(code, context);
   assert.match(await context.explain({src: 'blob:local-test'}, {code: 4}), /media error 4/);
-  const detail = await context.explain({src: 'https://example.googlevideo.com/video?test=private'}, {code: 4});
+  const video = {src: 'https://example.googlevideo.com/video?test=private'};
+  assert.match(context.explain(video, {code: 4}), /media error 4/);
+  context.performance.getEntriesByName = () => [{ initiatorType: 'video', responseStatus: 403 }];
+  const detail = context.explain(video, {code: 4});
   assert.match(detail, /HTTP 403/);
   assert.doesNotMatch(detail, /private|googlevideo|\[object/);
 });
@@ -355,4 +375,34 @@ test('a missing WASM selection response still releases a usable page format', as
   const lookup = context.YLP.getWasmPlayer('test',new AbortController().signal);
   timeout();
   assert.equal((await lookup).progressiveFormats[0], file);
+});
+
+test('a failed MP4 refreshes once with the same session and preserves playback position', async () => {
+  const app = player();
+  const events = [];
+  app.observeRefresh(events);
+  const rejected = 'https://media.invalid/old';
+  const fresh = { progressiveFormats: [{ height: 360, url: 'https://media.invalid/new' }] };
+  app.info({ progressiveFormats: [{ height: 360, url: rejected }], videoFormats: [], audioFormats: [] });
+  let calls = 0;
+  app.context.YLP.refreshWebPlayback = async (id, urls, signal) => {
+    calls++;
+    assert.equal(id, 'video');
+    assert.deepEqual(Array.from(urls), [rejected]);
+    assert.equal(signal.aborted, false);
+    return fresh;
+  };
+  await app.applyQuality(360, true);
+  app.video.currentTime = 24;
+  app.video.error = {code: 4};
+  app.video.dispatchEvent(new Event('error'));
+  await flush();
+  assert.equal(calls, 1);
+  assert.equal(events[0][0], fresh);
+  assert.equal(events[0][1].at, 24);
+  await app.applyQuality(360, true);
+  app.video.dispatchEvent(new Event('error'));
+  await flush();
+  assert.equal(calls, 1);
+  assert.equal(events[1][0], 'Playback failed.');
 });

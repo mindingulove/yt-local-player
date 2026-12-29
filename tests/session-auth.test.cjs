@@ -57,7 +57,7 @@ function client(respond, options = {}) {
   }
   if (options.prepareStreams) ctx.YLP.decipherStreams = options.prepareStreams;
   runInContext(code, ctx);
-  return { getPlayer: ctx.YLP.getPlayer, getLoginState: ctx.YLP.getLoginState, requests, document };
+  return { getPlayer: ctx.YLP.getPlayer, refreshWebPlayback: ctx.YLP.refreshWebPlayback, getLoginState: ctx.YLP.getLoginState, requests, document };
 }
 
 test('signed-in web requests use the browser cookie jar without reading cookies or building credentials', async () => {
@@ -261,4 +261,21 @@ test('a separate format failing preparation preserves a page-provided playable M
   assert.equal(result.client, 'WEB_PAGE');
   assert.equal(result.progressiveFormats[0].url, url);
   assert.equal(app.requests.length, 0);
+});
+
+test('stream refresh uses the active web account and discards rejected URLs', async () => {
+  const old = playable('video');
+  const renewed = playable('video');
+  renewed.streamingData.hlsManifestUrl += '?renewed';
+  const replies = [renewed, old, blocked];
+  const app = client(() => replies.shift(), { player: old, config: { LOGGED_IN: true, SESSION_INDEX: 2 } });
+  const refresh = () => app.refreshWebPlayback('video', [old.streamingData.hlsManifestUrl], new AbortController().signal);
+  assert.equal((await refresh()).hls, renewed.streamingData.hlsManifestUrl);
+  assert.equal(await refresh(), null);
+  assert.equal((await refresh()).loginRequired, true);
+  for (const req of app.requests) {
+    assert.equal(req.credentials, 'same-origin');
+    assert.equal(req.headers['X-Goog-AuthUser'], '2');
+    assert.equal(req.body.context.client.clientName, 'WEB');
+  }
 });
