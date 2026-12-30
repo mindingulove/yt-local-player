@@ -33,10 +33,107 @@ test('Safari starts one bundled helper for concurrent requests and uses its priv
     paths.push(url);
     return { ok: true, json: async () => ({ ok: true }) };
   });
-  await Promise.all([request('/ping'), request('/prepare?session=11111111-1111-4111-8111-111111111111&v=sample12345&height=720&lang=en')]);
+  await Promise.all([request('/ping'), request('/status?session=11111111-1111-4111-8111-111111111111')]);
   assert.equal(starts, 1);
-  assert.deepEqual(paths, ['http://127.0.0.1:50001/ping', 'http://127.0.0.1:50001/prepare?session=11111111-1111-4111-8111-111111111111&v=sample12345&height=720&lang=en']);
+  assert.deepEqual(paths, ['http://127.0.0.1:50001/ping', 'http://127.0.0.1:50001/status?session=11111111-1111-4111-8111-111111111111']);
 });
+
+for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension']) {
+  test(`${scheme} prepares with the requesting tab’s cookies over native messaging`, async () => {
+    const messages = [];
+    const queries = [];
+    const tab = scheme === 'moz-extension' ? { id: 2, cookieStoreId: 'container' } : { id: 2 };
+    const ctx = vm.createContext({
+      URLSearchParams, AbortSignal, setTimeout: fn => setImmediate(fn),
+      fetch: () => assert.fail('cookies must not travel over HTTP'),
+      browser: {
+        cookies: {
+          getAllCookieStores: async () => [{ id: 'regular', tabIds: [1] }, { id: 'private', tabIds: [2] }],
+          getAll: async (query) => {
+            queries.push(query);
+            if (scheme === 'moz-extension' && !query.firstPartyDomain) throw Error('firstPartyDomain required');
+            return [{ name: 'session', value: 'fixture' }];
+          },
+        },
+        runtime: {
+          getURL: () => scheme + '://fixture/',
+          onMessage: { addListener() {} },
+          sendNativeMessage: async (host, msg) => {
+            messages.push([host, msg]);
+            return { endpoint: { port: 54321, token: 'a'.repeat(64) }, result: { state: 'downloading' } };
+          },
+        },
+      },
+    });
+    vm.runInContext(background, ctx);
+    const msg = { type: 'helper', path: '/prepare?session=11111111-1111-4111-8111-111111111111&v=sample12345&height=480&lang=' };
+    const url = 'https://www.youtube.com/watch?v=sample12345';
+    assert.equal((await ctx.handle(msg, { url, tab })).state, 'downloading');
+    const [host, request] = messages[0];
+    const safari = scheme === 'safari-web-extension';
+    assert.equal(host, safari ? 'application.id' : 'io.github.ytlocalplayer.helper');
+    assert.equal(request.type, 'prepare');
+    assert.equal((safari ? JSON.parse(request.payload) : request).cookies[0].value, 'fixture');
+    assert.equal(queries.at(-1).storeId, tab.cookieStoreId || 'private');
+    assert.equal(queries.at(-1).url, url);
+    if (scheme === 'moz-extension') assert.equal(queries.at(-1).firstPartyDomain, 'youtube.com');
+    assert.equal((await ctx.handle(msg, { url, tab: { id: 3 } })).state, 'error');
+    assert.equal((await ctx.handle(msg, { url: 'https://example.org/', tab })).state, 'error');
+    assert.equal(messages.length, 1);
+  });
+}
+
+for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension']) {
+  test(`${scheme} waits for a second tab's session without borrowing the first tab's cookies`, async () => {
+    const url = 'https://www.youtube.com/watch?v=sample12345';
+    const prepared = [];
+    let mapped = false;
+    let secondReads = 0;
+    const cookies = value => [{ name: 'LOGIN_INFO', value }, { name: '__Secure-3PAPISID', value }];
+    const ctx = vm.createContext({
+      URLSearchParams, setTimeout: fn => setImmediate(fn),
+      fetch: () => assert.fail('anonymous HTTP prepare'),
+      browser: {
+        tabs: { get: async id => ({ id, url }) },
+        cookies: {
+          getAllCookieStores: async () => {
+            const stores = [{ id: 'first', tabIds: [31] }, { id: 'second', tabIds: mapped ? [32] : [] }];
+            mapped = true;
+            return stores;
+          },
+          getAll: async ({ storeId }) => {
+            if (storeId === 'second' && ++secondReads === 1) return [{ name: 'PREF', value: 'fixture' }];
+            return cookies(storeId);
+          },
+        },
+        runtime: {
+          getURL: () => scheme + '://fixture/',
+          onMessage: { addListener() {} },
+          sendNativeMessage: async (_, message) => {
+            const { args, cookies } = message.payload ? JSON.parse(message.payload) : message;
+            prepared.push([args.session, cookies[0].value]);
+            return { result: { state: 'downloading' }, endpoint: { port: 43210, token: 'a'.repeat(64) } };
+          },
+        },
+      },
+    });
+    vm.runInContext(background, ctx);
+    const start = (id, digit) => {
+      const session = digit.repeat(36);
+      const path = `/prepare?session=${session}&v=sample12345&height=480&lang=`;
+      const tab = { id, active: id === 31 };
+      if (scheme === 'moz-extension') tab.cookieStoreId = id === 31 ? 'first' : 'second';
+      return ctx.handle({ type: 'helper', path, signedIn: true }, { tab });
+    };
+    const result = await Promise.all([start(32, '2'), start(31, '1')]);
+    assert.deepEqual(result.map(r => r.state), ['downloading', 'downloading']);
+    assert.deepEqual(prepared.sort(), [['1'.repeat(36), 'first'], ['2'.repeat(36), 'second']]);
+    assert.equal(secondReads, 2);
+    ctx.browser.cookies.getAll = async () => [{ name: 'PREF', value: 'fixture' }];
+    assert.equal((await start(32, '3')).state, 'error');
+    assert.equal(prepared.length, 2);
+  });
+}
 
 test('native startup failures can be retried, invalid paths never launch a process', async () => {
   let calls = 0;
@@ -86,20 +183,27 @@ test('tab closure releases a prepare request even if native startup was still pe
     AbortSignal, URLSearchParams,
     fetch: async (url) => {
       calls.push(new URL(url).pathname);
-      if (calls.length === 1) await waiting;
       return { ok: true, json: async () => ({}) };
     },
     browser: {
+      cookies: {
+        getAllCookieStores: async () => [{ id: 'regular', tabIds: [42] }],
+        getAll: async () => [],
+      },
       tabs: { onRemoved: { addListener(fn) { closed = fn; } } },
       runtime: {
         getURL: () => 'safari-web-extension://test/',
         onMessage: { addListener() {} },
-        sendNativeMessage: async () => ({ port: 50301, token: 'f'.repeat(64) }),
+        sendNativeMessage: async () => {
+          calls.push('/prepare');
+          await waiting;
+          return { endpoint: { port: 50301, token: 'f'.repeat(64) }, result: {} };
+        },
       },
     },
   });
   vm.runInContext(background, context);
-  const start = context.sessionRequest('/prepare?session=11111111-1111-4111-8111-111111111111&v=sample12345&height=480&lang=&start=123', 42);
+  const start = context.sessionRequest('/prepare?session=11111111-1111-4111-8111-111111111111&v=sample12345&height=480&lang=&start=123', 42, 'https://www.youtube.com/watch?v=sample12345', undefined, false);
   closed(42);
   await Promise.resolve();
   finish();

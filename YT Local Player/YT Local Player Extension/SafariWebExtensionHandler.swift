@@ -6,6 +6,7 @@ private final class HelperHost: @unchecked Sendable {
     let queue = DispatchQueue(label: "ytlocalplayer.helper")
     private var process: Process?
     private var input: Pipe?
+    private var output: Pipe?
     private var endpoint: [String: Any]?
 
     func start() throws -> [String: Any] {
@@ -30,10 +31,34 @@ private final class HelperHost: @unchecked Sendable {
             ])
         }
         self.process = task
+        self.output = output
         self.input = input
         self.endpoint = endpoint
         return endpoint
     }
+
+    func prepare(_ payload: String) throws -> [String: Any] {
+        let endpoint = try start()
+        guard let task = process, let input, let output, payload.utf8.count <= 262144,
+              !payload.contains("\n"), !payload.contains("\r") else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+        defer { timeout.cancel() }
+        try input.fileHandleForWriting.write(contentsOf: Data((payload + "\n").utf8))
+        var data = Data()
+        while data.last != 10 && data.count < 65536 {
+            let chunk = output.fileHandleForReading.availableData
+            guard !chunk.isEmpty else { throw CocoaError(.fileReadUnknown) }
+            data.append(chunk)
+        }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return ["endpoint": endpoint, "result": result]
+    }
+
 }
 
 class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
@@ -46,6 +71,9 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if message?["type"] == "startHelper" {
                 do { value = try HelperHost.shared.start() }
                 catch { value = ["error": error.localizedDescription] }
+            } else if message?["type"] == "prepare", let payload = message?["payload"] {
+                do { value = try HelperHost.shared.prepare(payload) }
+                catch { value = ["error": "The bundled helper could not prepare playback."] }
             } else {
                 value = ["error": "Unknown native request."]
             }

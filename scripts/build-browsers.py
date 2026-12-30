@@ -26,7 +26,6 @@ def build(target):
     (out / "lib" / "browser-shim.js").write_text(SHIM)
 
     manifest = json.loads((SRC / "manifest.json").read_text())
-    manifest["permissions"].remove("nativeMessaging")
     cs = manifest["content_scripts"][0]
     # hls.js is declared by the shared manifest; the API shim must load first.
     cs["js"] = ["lib/browser-shim.js", *cs["js"]]

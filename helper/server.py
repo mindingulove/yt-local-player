@@ -54,10 +54,30 @@ def start_directory():
         return folder, lease
 
 
+def youtube_cookie_jar(cookies):
+    rows = []
+    for cookie in cookies:
+        domain = cookie["domain"].removeprefix(".")
+        name, value, path = cookie["name"], cookie["value"], cookie["path"]
+        if domain not in ("youtube.com", "www.youtube.com") or not path.startswith("/"):
+            continue
+        if not name or any(re.search(r"[\x00-\x1f\x7f]", field) for field in (name, value, path)):
+            continue
+        subdomains = not cookie["hostOnly"]
+        expires = int(cookie.get("expirationDate", 0))
+        if expires and expires <= time.time():
+            continue
+        rows.append("\t".join(["." + domain if subdomains else domain,
+            "TRUE" if subdomains else "FALSE", path, "TRUE" if cookie["secure"] else "FALSE",
+            str(expires), name, value]))
+    return ("# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n").encode() if rows else b""
+
+
 class Stream:
     def __init__(self, root, on_rate_limit=None):
         self.folder = Path(tempfile.mkdtemp(dir=root))
         self.ticket = secrets.token_hex(24)
+        self.cookies = b""
         self.children = []
         self.error = ""
         self.reason = ""
@@ -66,6 +86,18 @@ class Stream:
         self.playlist_version = None
         self.segment_ends = []
         self.last_used = time.monotonic()
+
+    def start_source(self, args, stderr):
+        options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True)
+        if not self.cookies:
+            return subprocess.Popen(args, **options)
+        # Each download gets an anonymous, seekable jar, including concurrent exports.
+        with tempfile.TemporaryFile() as jar:
+            jar.write(self.cookies)
+            jar.seek(0)
+            fd = jar.fileno()
+            return subprocess.Popen([*args[:-1], "--cookies", f"/dev/fd/{fd}", args[-1]],
+                                    pass_fds=(fd,), **options)
 
     def start(self, url, height, language, start=0):
         cap = "1080" if height == "auto" else height
@@ -81,10 +113,9 @@ class Stream:
                             "--downloader", "ffmpeg", "--ffmpeg-location", FFMPEG,
                             "-f", fmt, "-o", "-", url]
         section = ["--download-sections", f"*{start}-inf"] if start else []
-        reader = subprocess.Popen(
+        reader = self.start_source(
             [*self.source_args[:-1], *section, "--no-simulate", "--print-to-file",
-             "before_dl:%(duration)s", str(self.folder / "duration"), url], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True)
+             "before_dl:%(duration)s", str(self.folder / "duration"), url], stderr=subprocess.PIPE)
         self.children.append(reader)
         self.diagnostic = threading.Thread(target=self.read_diagnostic, args=(reader.stderr,), daemon=True)
         self.diagnostic.start()
@@ -113,7 +144,8 @@ class Stream:
                         self.on_rate_limit()
                 elif self.reason == RATE_LIMIT_MESSAGE:
                     continue
-                elif b"sign in" in lower or b"confirm you" in lower:
+                elif lower.startswith(b"error:") and any(marker in lower for marker in (
+                        b"sign in", b"confirm you", b"captcha challenge")):
                     self.reason = VERIFICATION_MESSAGE
                 elif forbidden and (self.folder / "duration").is_file():
                     # before_dl has run: this refusal occurred after extraction.
@@ -159,7 +191,9 @@ class Stream:
             if self.error == STREAM_FORBIDDEN:
                 return {"state": "error", "code": "stream_forbidden", "error": self.error}
             if self.error == VERIFICATION_MESSAGE:
-                return {"state": "error", "code": "verification_required", "error": self.error}
+                detail = ("YouTube requested verification after the helper received this tab’s cookies."
+                          if self.cookies else "YouTube requested verification. The helper received no YouTube cookies for this tab.")
+                return {"state": "error", "code": "verification_required", "error": detail}
             if self.error == RATE_LIMIT_MESSAGE:
                 return {"state": "error", "code": "rate_limited", "error": self.error}
             return {"state": "error", "error": self.error}
@@ -216,6 +250,31 @@ class PlayerServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.retry_at = 0
         atexit.register(self.cleanup)
+
+    def prepare(self, args, cookies=()):
+        # Both transports hold the session lock while preparing a stream.
+        key = args.get("session", "")
+        vid, height = args.get("v", ""), args.get("height", "auto")
+        lang, start = args.get("lang", ""), args.get("start", "0")
+        if not SESSION_ID.fullmatch(key) or not re.fullmatch(r"[0-9]{1,7}", start):
+            return {"error": "Invalid playback session or start time"}, 400
+        if not VIDEO_ID.fullmatch(vid) or height not in HEIGHTS or (lang and not LANGUAGE.fullmatch(lang)):
+            return {"error": "Invalid stream selection"}, 400
+        stream = self.sessions.get(key)
+        if not stream:
+            remaining = math.ceil(self.retry_at - time.monotonic())
+            if remaining > 0:
+                return {"state": "error", "code": "rate_limited",
+                        "error": f"{RATE_LIMIT_MESSAGE} Try again in {remaining}s."}, 200
+            stream = Stream(self.root, self.on_rate_limit)
+            try:
+                stream.cookies = youtube_cookie_jar(cookies)
+                stream.start(f"https://www.youtube.com/watch?v={vid}", height, lang, int(start))
+            except (OSError, KeyError, TypeError, ValueError):
+                stream.close()
+                return {"state": "error", "error": "The helper could not start this stream."}, 200
+            self.sessions[key] = stream
+        return stream.status(f"http://127.0.0.1:{self.server_port}"), 200
 
     def on_rate_limit(self):
         with self.lock:
@@ -277,6 +336,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"ok": True, "streaming": True})
         if self.headers.get("X-YLP-Helper") is None:
             return self.reply({"error": "Extension request required"}, 403)
+        if self.server.secret and url.path == "/prepare":
+            return self.reply({"state": "error", "error": "Start playback through the tab’s native session."}, 400)
         args = parse_qs(url.query)
         key = args.get("session", [""])[0]
         if not SESSION_ID.fullmatch(key):
@@ -289,25 +350,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": True}
             elif url.path in ("/status", "/prepare"):
                 if not stream and url.path == "/prepare":
-                    vid = args.get("v", [""])[0]
-                    height = args.get("height", ["auto"])[0]
-                    lang = args.get("lang", [""])[0]
-                    start = args.get("start", ["0"])[0]
-                    if not re.fullmatch(r"[0-9]{1,7}", start):
-                        return self.reply({"error": "Invalid start time"}, 400)
-                    if not VIDEO_ID.fullmatch(vid) or height not in HEIGHTS or (lang and not LANGUAGE.fullmatch(lang)):
-                        return self.reply({"error": "Invalid stream selection"}, 400)
-                    remaining = math.ceil(self.server.retry_at - time.monotonic())
-                    if remaining > 0:
-                        return self.reply({"state": "error", "code": "rate_limited",
-                            "error": f"{RATE_LIMIT_MESSAGE} Try again in {remaining}s."})
-                    stream = Stream(self.server.root, self.server.on_rate_limit)
-                    try:
-                        stream.start(f"https://www.youtube.com/watch?v={vid}", height, lang, int(start))
-                    except (OSError, TypeError) as error:
-                        stream.close()
-                        return self.reply({"state": "error", "error": str(error)})
-                    self.server.sessions[key] = stream
+                    result, status = self.server.prepare({name: values[0] for name, values in args.items()})
+                    return self.reply(result, status)
                 at = args.get("at", [None])[0]
                 if at is not None and not re.fullmatch(r"[0-9]{1,10}", at):
                     return self.reply({"error": "Invalid position"}, 400)
@@ -334,8 +378,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Export on explicit Save; regular playback stores segments only.
                 source = None
                 if stream.offset:
-                    source = subprocess.Popen(stream.source_args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                              start_new_session=True)
+                    source = stream.start_source(stream.source_args, stderr=subprocess.DEVNULL)
                     stream.children.append(source)
                 export = subprocess.Popen([FFMPEG, "-nostdin", "-loglevel", "error",
                     "-i", "pipe:0" if source else "index.m3u8", "-c", "copy", "-bsf:a", "aac_adtstoasc",
@@ -379,10 +422,20 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve():
     server = PlayerServer()
+    bridge = None
     if BUNDLED:
         print(json.dumps({"port": server.server_port, "token": server.secret}), flush=True)
         def disconnect():
-            sys.stdin.buffer.read()
+            for line in sys.stdin.buffer:
+                try:
+                    message = json.loads(line)
+                    with server.lock:
+                        result, _ = server.prepare(message["args"], message["cookies"])
+                except (KeyError, TypeError, ValueError):
+                    result = {"state": "error", "error": "Invalid playback request."}
+                print(json.dumps(result), flush=True)
+                del line
+                message = None
             # Active tabs may outlive Safari's idle native messaging process.
             while True:
                 with server.lock:
@@ -391,10 +444,21 @@ def serve():
                 time.sleep(5)
             server.shutdown()
         threading.Thread(target=disconnect, daemon=True).start()
+    else:
+        if __package__:
+            from .native_host import register_hosts, start_bridge
+        else:
+            from native_host import register_hosts, start_bridge
+        register_hosts()
+        bridge = start_bridge(server)
     threading.Thread(target=server.expire, daemon=True).start()
     try:
         server.serve_forever()
     finally:
+        if bridge:
+            bridge.shutdown()
+            bridge.server_close()
+            Path(bridge.server_address).unlink(missing_ok=True)
         server.server_close()
         server.cleanup()
         atexit.unregister(server.cleanup)

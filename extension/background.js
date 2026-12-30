@@ -104,12 +104,71 @@ async function selectWasmFormats(input) {
   return chrome.runtime.sendMessage({ type: "wasmOffscreenSelect", input });
 }
 
-async function sessionRequest(path, tabId) {
+async function tabCookies(tabId, storeId, url, firefox) {
+  if (!storeId) {
+    const stores = await browser.cookies.getAllCookieStores();
+    storeId = stores.find(store => store.tabIds.includes(tabId))?.id;
+  }
+  if (!storeId) return null;
+  const query = { storeId, url };
+  try {
+    return await browser.cookies.getAll(query);
+  } catch (error) {
+    if (!firefox || !/firstPartyDomain/i.test(error.message)) throw error;
+    return browser.cookies.getAll({ ...query, firstPartyDomain: "youtube.com" });
+  }
+}
+
+// These are the session markers checked by the bundled yt-dlp YouTube extractor.
+function hasSignInCookies(cookies) {
+  const names = new Set(cookies.filter(cookie => cookie.value).map(cookie => cookie.name));
+  return names.has("LOGIN_INFO") && ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"].some(name => names.has(name));
+}
+
+async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn) {
+  const scheme = browser.runtime.getURL("");
+  const safari = scheme.startsWith("safari-web-extension:");
+  const firefox = scheme.startsWith("moz-extension:");
+  const args = Object.fromEntries(new URLSearchParams(path.split("?")[1]));
+  let cookies;
+  try {
+    if (!senderUrl && Number.isInteger(tabId)) senderUrl = (await browser.tabs.get(tabId)).url;
+    if (!Number.isInteger(tabId) || !/^https:\/\/(?:www|m)\.youtube\.com\//.test(senderUrl)) {
+      return { state: "error", error: "Open a YouTube tab to start local playback." };
+    }
+    const url = `https://www.youtube.com/watch?v=${args.v}`;
+    // A newly opened tab may arrive before its cookie store lists the tab.
+    // Resolve only this tab's store. No download starts during these local checks.
+    for (const delay of [0, 150, 450, 900]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      cookies = await tabCookies(tabId, storeId, url, firefox);
+      if (cookies && (signedIn === true ? hasSignInCookies(cookies) : cookies.length || signedIn === false)) break;
+    }
+    if (!cookies || (signedIn === true && !hasSignInCookies(cookies))) {
+      return { state: "error", error: "The browser hasn’t made this tab’s YouTube cookies available. Open the tab and choose Retry." };
+    }
+  } catch {
+    return { state: "error", error: "Allow the extension on youtube.com so the helper can use this tab’s session." };
+  }
+  try {
+    const reply = safari
+      ? await browser.runtime.sendNativeMessage("application.id", { type: "prepare", payload: JSON.stringify({ args, cookies }) })
+      : await browser.runtime.sendNativeMessage("io.github.ytlocalplayer.helper", { type: "prepare", args, cookies });
+    if (!reply?.result) throw new Error("Helper unavailable");
+    if (safari) nativeEndpoint = Promise.resolve(reply.endpoint);
+    return reply.result;
+  } catch {
+    return { state: "error", error: safari ? "Safari could not start its bundled helper." :
+      "Start the updated local helper to register the browser’s native messaging host, then retry." };
+  }
+}
+
+async function sessionRequest(path, tabId, senderUrl, storeId, signedIn) {
   if (!helperPath.test(path) || path === "/ping") return helperRequest(path);
   const key = new URLSearchParams(path.split("?")[1]).get("session");
   if (path.startsWith("/prepare")) {
     tabSessions.set(tabId, key);
-    const pending = helperRequest(path);
+    const pending = prepareWithSession(path, tabId, senderUrl, storeId, signedIn);
     preparing.set(key, pending);
     try { return await pending; } finally { preparing.delete(key); }
   }
@@ -134,7 +193,7 @@ function handle(msg, sender) {
 
     // Local yt-dlp helper.
     case "helper":
-      return sessionRequest(msg.path, sender?.tab?.id);
+      return sessionRequest(msg.path, sender?.tab?.id, sender?.url ?? sender?.tab?.url, sender?.tab?.cookieStoreId, msg.signedIn);
 
     // SponsorBlock segments, looked up by a 4-char SHA-256 prefix of the video
     // id so the server never learns exactly which video is being watched.

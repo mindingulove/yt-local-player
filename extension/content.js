@@ -39,7 +39,11 @@
   }
   globalThis.YLP = Object.assign(globalThis.YLP || {}, { mark });
 
-  const helper = (path) => browser.runtime.sendMessage({ type: "helper", path });
+  function helper(path) {
+    const message = { type: "helper", path };
+    if (path.startsWith("/prepare?")) message.signedIn = YLP.getLoginState?.(overlay?.initialLoginState) ?? null;
+    return browser.runtime.sendMessage(message);
+  }
 
   // Tiny DOM builder (avoids innerHTML, which YouTube's Trusted Types policy blocks).
   function h(tag, props = {}, ...children) {
