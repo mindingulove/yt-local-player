@@ -14,6 +14,11 @@ private final class HelperHost: @unchecked Sendable {
         let task = Process()
         task.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/NativeHelper.app/Contents/MacOS/NativeHelper")
         let input = Pipe(), output = Pipe()
+        let library = try FileManager.default.url(for: .libraryDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        var environment = ProcessInfo.processInfo.environment
+        environment["YLP_DIAGNOSTIC_DIR"] = library.appendingPathComponent("Logs/YT Local Player").path
+        task.environment = environment
         task.standardInput = input
         task.standardOutput = output
         try task.run()

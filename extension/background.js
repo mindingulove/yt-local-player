@@ -53,7 +53,7 @@ async function getDislikes(videoId) {
 // Safari starts the executable embedded in its signed extension on first use.
 let nativeEndpoint;
 const sessionPattern = "[a-f0-9-]{36}";
-const helperPath = new RegExp(`^/(?:ping|release\\?session=${sessionPattern}|status\\?session=${sessionPattern}(?:&at=[0-9]{1,10})?|prepare\\?session=${sessionPattern}&v=[\\w-]{11}&height=(?:auto|144|240|360|480|720|1080)&lang=[a-zA-Z0-9-]{0,35}(?:&start=[0-9]{1,7})?)$`);
+const helperPath = new RegExp(`^/(?:ping|release\\?session=${sessionPattern}|status\\?session=${sessionPattern}(?:&at=[0-9]{1,10})?|prepare\\?session=${sessionPattern}&v=[\\w-]{11}&height=(?:auto|144|240|360|480|720|1080)&lang=[a-zA-Z0-9-]{0,35}(?:&start=[0-9]{1,7})?(?:&source=grayjay)?)$`);
 const tabSessions = new Map();
 const preparing = new Map();
 async function helperRequest(path) {
@@ -125,7 +125,7 @@ function hasSignInCookies(cookies) {
   return names.has("LOGIN_INFO") && ["SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"].some(name => names.has(name));
 }
 
-async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn) {
+async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn, background) {
   const scheme = browser.runtime.getURL("");
   const safari = scheme.startsWith("safari-web-extension:");
   const firefox = scheme.startsWith("moz-extension:");
@@ -135,6 +135,13 @@ async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn) {
     if (!senderUrl && Number.isInteger(tabId)) senderUrl = (await browser.tabs.get(tabId)).url;
     if (!Number.isInteger(tabId) || !/^https:\/\/(?:www|m)\.youtube\.com\//.test(senderUrl)) {
       return { state: "error", error: "Open a YouTube tab to start local playback." };
+    }
+    if (args.source === "grayjay") {
+      const ping = await helperRequest("/ping");
+      if (!ping.ok && ping.state === "offline") return ping;
+      if (!ping.sources?.includes("grayjay")) {
+        return { state: "error", error: "Install the updated helper with Grayjay support, then choose Retry." };
+      }
     }
     const url = `https://www.youtube.com/watch?v=${args.v}`;
     // A newly opened tab may arrive before its cookie store lists the tab.
@@ -151,6 +158,11 @@ async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn) {
     return { state: "error", error: "Allow the extension on youtube.com so the helper can use this tab’s session." };
   }
   try {
+    args.browser = safari ? "safari" : firefox ? "firefox" : "chromium";
+    args.signedIn = signedIn;
+    args.browserCookieCount = cookies.length;
+    args.browserHasSignInMarkers = hasSignInCookies(cookies);
+    args.background = background;
     const reply = safari
       ? await browser.runtime.sendNativeMessage("application.id", { type: "prepare", payload: JSON.stringify({ args, cookies }) })
       : await browser.runtime.sendNativeMessage("io.github.ytlocalplayer.helper", { type: "prepare", args, cookies });
@@ -163,12 +175,12 @@ async function prepareWithSession(path, tabId, senderUrl, storeId, signedIn) {
   }
 }
 
-async function sessionRequest(path, tabId, senderUrl, storeId, signedIn) {
+async function sessionRequest(path, tabId, senderUrl, storeId, signedIn, background) {
   if (!helperPath.test(path) || path === "/ping") return helperRequest(path);
   const key = new URLSearchParams(path.split("?")[1]).get("session");
   if (path.startsWith("/prepare")) {
     tabSessions.set(tabId, key);
-    const pending = prepareWithSession(path, tabId, senderUrl, storeId, signedIn);
+    const pending = prepareWithSession(path, tabId, senderUrl, storeId, signedIn, background);
     preparing.set(key, pending);
     try { return await pending; } finally { preparing.delete(key); }
   }
@@ -184,6 +196,86 @@ browser.tabs?.onRemoved?.addListener((tabId) => {
   if (key) void sessionRequest(`/release?session=${key}`, tabId);
 });
 
+// The requesting document owns the temporary tab through this port. It
+// sends no cookies. The eventual prepare still originates in the watch tab.
+browser.runtime.onConnect?.addListener(port => {
+  if (!port.name.startsWith("yt-check:")) return;
+  const id = port.name.slice("yt-check:".length);
+  const owner = port.sender?.tab;
+  const url = new URL(port.sender?.url || "about:blank");
+  if (!owner || port.sender.frameId > 0 || !/^https:\/\/(www|m)\.youtube\.com$/.test(url.origin) ||
+      url.pathname !== "/watch" || url.searchParams.get("v") !== id || !/^[\w-]{11}$/.test(id)) {
+    port.disconnect();
+    return;
+  }
+  const key = crypto.randomUUID();
+  let tab, closed = false, checking = false;
+  function end() {
+    if (!closed) port.disconnect();
+    cleanup();
+  }
+  function cleanup() {
+    closed = true;
+    browser.tabs.onRemoved.removeListener(removed);
+    browser.tabs.onUpdated.removeListener(navigated);
+    if (tab) {
+      const child = tab.id;
+      tab = null;
+      void browser.tabs.remove(child).catch(() => {});
+    }
+  }
+  function removed(tabId) {
+    if (tabId === tab?.id) { tab = null; end(); }
+  }
+  function navigated(tabId, change) {
+    if (tabId !== tab?.id || !change.url || change.url === "about:blank") return;
+    const next = new URL(change.url);
+    if (next.hostname === "accounts.google.com" || (next.origin === url.origin &&
+        (next.pathname !== "/watch" || next.searchParams.get("v") === id))) return;
+    // The user has repurposed the tab. Relinquish it without closing it.
+    tab = null;
+    end();
+  }
+  port.onDisconnect.addListener(cleanup);
+  browser.tabs.onRemoved.addListener(removed);
+  browser.tabs.onUpdated.addListener(navigated);
+  port.onMessage.addListener(async action => {
+    if (!tab || closed) return;
+    if (action === "show") {
+      await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+      return;
+    }
+    if (action !== "poll" || checking) return;
+    checking = true;
+    try {
+      const status = await browser.tabs.sendMessage(tab.id, { type: "nativeCheckStatus", id, key }, { frameId: 0 });
+      if (closed) return;
+      if (status === "left") { tab = null; end(); }
+      else if (status === "ready" || status === "challenge") port.postMessage(status);
+    } catch { /* The check tab may be loading or on YouTube's sign-in page. */ }
+    finally { checking = false; }
+  });
+  (async () => {
+    const options = { active: false, windowId: owner.windowId, url: "about:blank" };
+    if (browser.runtime.getURL("").startsWith("moz-extension:")) {
+      if (!owner.cookieStoreId) throw new Error("Missing Firefox cookie store");
+      options.cookieStoreId = owner.cookieStoreId;
+    }
+    tab = await browser.tabs.create(options);
+    if (closed || tab.active || tab.windowId !== owner.windowId || tab.incognito !== owner.incognito ||
+        (options.cookieStoreId && tab.cookieStoreId !== options.cookieStoreId)) return end();
+    // Navigate only after the browser has created the tab in the right context.
+    const watch = new URL("/watch", url.origin);
+    watch.searchParams.set("v", id);
+    watch.hash = "ylp-check=" + key;
+    // Content also mutes native media at document start on browsers that
+    // do not implement tab muting.
+    await browser.tabs.update(tab.id, { muted: true }).catch(() => {});
+    if (closed || !tab) return;
+    await browser.tabs.update(tab.id, { url: watch.href });
+  })().catch(end);
+});
+
 function handle(msg, sender) {
   switch (msg?.type) {
     case "wasmSelect":
@@ -193,7 +285,7 @@ function handle(msg, sender) {
 
     // Local yt-dlp helper.
     case "helper":
-      return sessionRequest(msg.path, sender?.tab?.id, sender?.url ?? sender?.tab?.url, sender?.tab?.cookieStoreId, msg.signedIn);
+      return sessionRequest(msg.path, sender?.tab?.id, sender?.url ?? sender?.tab?.url, sender?.tab?.cookieStoreId, msg.signedIn, typeof sender?.tab?.active === "boolean" ? !sender.tab.active : null);
 
     // SponsorBlock segments, looked up by a 4-char SHA-256 prefix of the video
     // id so the server never learns exactly which video is being watched.

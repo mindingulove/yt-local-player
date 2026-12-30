@@ -12,7 +12,12 @@
 </style>
 <h3>Player</h3>
 <label><input type="checkbox" id="enabled"> Replace YouTube player</label>
-<div>Source · Local yt-dlp helper</div>
+<label>Playback source
+  <select id="playbackSource">
+    <option value="yt-dlp">yt-dlp</option>
+    <option value="grayjay">Grayjay</option>
+  </select>
+</label>
 <div id="helper"></div>
 
 <h3>Page</h3>

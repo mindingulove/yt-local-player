@@ -1,0 +1,6 @@
+<Project>
+  <!-- Keep upstream's resource names identical on macOS, Linux and Windows. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Grayjay.Engine'">
+    <EmbeddedResource Update="ScriptDeps/*.js" LogicalName="Grayjay.Engine.ScriptDeps.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

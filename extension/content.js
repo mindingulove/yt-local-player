@@ -7,6 +7,7 @@
 (() => {
   let settings = {
     enabled: true,
+    playbackSource: "yt-dlp",
     quality: "auto",
     captions: "off",
     hideAds: true,
@@ -19,6 +20,7 @@
     saveEnabled: false, // Save (download) button is opt-in
     scrollHintDismissed: false,
   };
+  let settingsReady = false;
   let currentId = null;
   let overlay = null; // {root, video, status, toolbar}
   let dash = null;
@@ -26,6 +28,8 @@
   let pollTimer = null;
   let suppressTimer = null;
   let nativeVideoId = null;
+  let verificationHandoff = null;
+  const VERIFY_KEY = "ylp-verification-return";
   const previousMute = new WeakMap();
   function muteNative(video) {
     if (!previousMute.has(video)) previousMute.set(video, { muted: video.muted, defaultMuted: video.defaultMuted });
@@ -66,15 +70,36 @@
   // clean URL in history lets reloads and shared links use the selected source.
   function consumePlayerSwitch() {
     const url = new URL(location.href);
-    if (!url.searchParams.has("ylp-native")) return;
+    // A YouTube sign-in redirect can replace the watch history entry and
+    // drop its timestamp. Keep only the video and position in this tab.
+    try { verificationHandoff = JSON.parse(sessionStorage.getItem(VERIFY_KEY) || "null"); } catch {}
     const id = videoIdFromUrl();
-    if (url.searchParams.get("ylp-native") === id) nativeVideoId = id;
+    const check = url.hash.match(/^#ylp-check=([\da-f-]{36})$/);
+    if (check && id) {
+      verificationHandoff = { id, key: check[1] };
+      try { sessionStorage.setItem(VERIFY_KEY, JSON.stringify(verificationHandoff)); } catch {}
+      url.hash = "";
+    } else if (!url.searchParams.has("ylp-native")) {
+      // Discard transient state written by older same-tab handoffs.
+      if (verificationHandoff && !verificationHandoff.key) clearVerificationHandoff();
+      return;
+    }
+    if (id && url.searchParams.get("ylp-native") === id) nativeVideoId = id;
     url.searchParams.delete("ylp-native");
     history.replaceState(history.state, "", url.href);
   }
 
+  function clearVerificationHandoff() {
+    verificationHandoff = null;
+    try { sessionStorage.removeItem(VERIFY_KEY); } catch {}
+  }
+
   function extensionVideoId() {
     const id = videoIdFromUrl();
+    if (id && verificationHandoff) {
+      if (verificationHandoff.id === id) return null;
+      clearVerificationHandoff();
+    }
     if (nativeVideoId === id) return null;
     nativeVideoId = null;
     return id;
@@ -143,6 +168,10 @@
 
   function onAnyPlay(e) {
     const t = e.target;
+    if (verificationHandoff && verificationHandoff.id === videoIdFromUrl() && t instanceof HTMLMediaElement) {
+      t.muted = true;
+      return;
+    }
     if ((overlay || (settings.enabled && extensionVideoId())) && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
       muteNative(t);
       t.pause();
@@ -151,6 +180,7 @@
 
   function teardown() {
     playToken++;
+    overlay?.cancelCheck?.();
     releaseHelper(overlay);
     overlay?.lookupAbort?.abort();
     overlay?.cancelPlayback?.();
@@ -369,9 +399,53 @@
     if (currentId === videoIdFromUrl()) url.search = location.search;
     url.searchParams.set("v", currentId);
     url.searchParams.set("ylp-native", currentId);
-    const at = Math.floor(playerPosition() || overlay.resumeState?.at || startTimeFromUrl());
+    const at = Math.floor(playerPosition() || overlay?.resumeState?.at || startTimeFromUrl());
     if (at > 0) url.searchParams.set("t", at + "s");
+    else url.searchParams.delete("t");
     location.assign(url.href);
+  }
+
+  function nativeCheckStatus(msg) {
+    if (location.pathname === "/signin" && verificationHandoff?.key === msg.key) return "challenge";
+    if (location.pathname !== "/watch") return "waiting";
+    if (!verificationHandoff || verificationHandoff.key !== msg.key || videoIdFromUrl() !== msg.id) return "left";
+    const node = document.createElement("template");
+    node.dataset.videoId = msg.id;
+    node.setAttribute("data-check-playability", "");
+    document.documentElement.appendChild(node);
+    try {
+      node.dispatchEvent(new Event("ylp-read-page-session", { bubbles: true }));
+      if (node.hasAttribute("data-verification-required")) return "challenge";
+      return node.hasAttribute("data-playable") ? "ready" : "waiting";
+    } finally { node.remove(); }
+  }
+
+  function backgroundVerification(player, id, alreadyRetried) {
+    return new Promise(resolve => {
+      let canRetry = !alreadyRetried;
+      const port = browser.runtime.connect({ name: "yt-check:" + id });
+      const finish = ready => {
+        if (player.cancelCheck !== cancel) return;
+        player.cancelCheck = null;
+        clearInterval(poll);
+        clearTimeout(prompt);
+        port.disconnect();
+        resolve(ready);
+      };
+      const cancel = () => finish(false);
+      player.cancelCheck = cancel;
+      port.onMessage.addListener(status => {
+        if (status === "challenge") canRetry = true;
+        if (status === "ready" && canRetry) finish(true);
+      });
+      port.onDisconnect.addListener(cancel);
+      const poll = setInterval(() => port.postMessage("poll"), 1000);
+      const prompt = setTimeout(() => {
+        setStatus(h("div", {}, alreadyRetried ? "Waiting for YouTube to confirm verification again." : "Waiting for YouTube in a background tab."),
+          button("Open YouTube check", () => port.postMessage("show")));
+      }, 6000);
+      setStatus(h("div", {}, "Checking playback in the background…"));
+    });
   }
 
   const btnRetry = () => button("Retry", retryPlayer);
@@ -394,11 +468,15 @@
   }
 
   function showError(title, detail, ...buttons) {
+    showPlayerActions(title, detail, [...buttons, button("Use YouTube player", useYouTubePlayer)]);
+  }
+
+  function showPlayerActions(title, detail, buttons) {
     overlay?.cancelPlayback?.();
     setStatus(
       h("div", {}, title),
       detail ? h("pre", {}, detail) : null,
-      h("div", { class: "ylp-buttons" }, ...buttons, button("Use YouTube player", useYouTubePlayer))
+      h("div", { class: "ylp-buttons" }, ...buttons)
     );
   }
 
@@ -1233,12 +1311,19 @@
     player.helperTarget = null;
     const video = player.video;
     showVideo();
-    if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = url;
-    else if (globalThis.Hls?.isSupported()) {
-      player.hls = new Hls();
-      player.hls.loadSource(url);
-      player.hls.attachMedia(video);
-    } else throw new Error("This browser cannot play HLS.");
+    const nativeHls = video.canPlayType("application/vnd.apple.mpegurl");
+    const safari = browser.runtime.getURL?.("")?.startsWith("safari-web-extension:");
+    if ((!safari || !nativeHls) && globalThis.Hls?.isSupported()) {
+      const hls = player.hls = new Hls();
+      hls.on(Hls.Events.ERROR, (_, error) => {
+        if (error.fatal && overlay === player && player.hls === hls) {
+          showError("Local playback stopped.", `HLS playback failed (${error.details}).`, btnRetry());
+        }
+      });
+      hls.loadSource(url);
+      hls.attachMedia(video);
+    } else if (nativeHls) video.src = url;
+    else throw new Error("This browser cannot play HLS.");
     watchFirstFrames(player);
     resumeAt(Math.max(0, target - offset), paused);
     if (preferredCaption()) applyCaptions(preferredCaption());
@@ -1246,6 +1331,8 @@
 
   async function playViaHelper(id, targetTime, options = {}) {
     const player = overlay;
+    player.cancelCheck?.();
+    const generation = player.checkGeneration = (player.checkGeneration || 0) + 1;
     const video = player.video;
     const at = targetTime ?? (player.helperTarget ?? (player.helperPlaying ? playerPosition() : startTimeFromUrl()));
     const paused = options.paused ?? (player.helperPlaying ? video.paused : player.helperPaused ?? false);
@@ -1284,6 +1371,7 @@
     waiting(options.lowerQuality ? "Higher stream refused. Trying up to 480p…" : "Connecting to local helper…");
     const audio = info.audioTracks?.find((t) => t.id === player.audioTrackId);
     const args = new URLSearchParams({ session, v: id, height: quality, lang: audio?.lang || "", start: String(offset) });
+    if (settings.playbackSource === "grayjay") args.set("source", "grayjay");
     const prepare = `/prepare?${args}`;
     const status = `/status?session=${session}`;
     let reconnectDelay = 500;
@@ -1318,7 +1406,8 @@
           });
         }
         if (!["downloading", "ready"].includes(state?.state)) {
-          throw new Error(state?.error || "The local stream expired.");
+          const message = state?.error || "The local stream expired.";
+          throw new Error(state?.diagnosticId ? `${message} (Log ID ${state.diagnosticId})` : message);
         }
         if (state.duration > 0 && state.duration !== player.helperDuration) {
           player.helperDuration = state.duration;
@@ -1343,10 +1432,21 @@
         if (!active()) return;
         const position = player.helperPlaying ? playerPosition() : at;
         const wasPaused = player.helperPlaying ? video.paused : paused;
-        releaseHelper(player);
+        const releasedSession = releaseHelper(player);
         player.helperPlaying = false;
         video.pause();
         const buttons = [button("Retry", () => playViaHelper(id, position, { paused: wasPaused }))];
+        if (state?.code === "verification_required" || state?.code === "sign_in_required") {
+          await releasedSession;
+          if (overlay !== player || currentId !== id || player.helperSession || player.checkGeneration !== generation) return;
+          if (videoIdFromUrl() !== id || player.mini) {
+            return showError("YouTube requires verification.", String(error.message || error), ...buttons);
+          }
+          const ready = await backgroundVerification(player, id, options.checkedNative).catch(() => false);
+          if (overlay !== player || currentId !== id || player.helperSession || player.checkGeneration !== generation) return;
+          if (ready) return playViaHelper(id, position, { ...options, paused: wasPaused, checkedNative: true });
+          return showPlayerActions("The background check could not finish.", String(error.message || error), buttons);
+        }
         if (offset && state?.code === "stream_forbidden") {
           buttons.push(button("Load from beginning", () => playViaHelper(id, position, { fromBeginning: true, paused: wasPaused })));
         }
@@ -1376,7 +1476,7 @@
       if (event.target !== overlay?.video) return;
       // HLS errors are handled by playInBrowser's fallback to DASH.
       if (overlay?.helperPlaying && overlay.video.error) {
-        showError("Safari couldn't play this video.", overlay.video.error.message, btnRetry());
+        showError("Local playback stopped.", overlay.video.error.message, btnRetry());
       }
     });
     player.appendChild(overlay.root);
@@ -1752,7 +1852,7 @@
   }
 
   function onNavigate() {
-    if (docEl.dataset.ylpInstance !== INSTANCE) return;
+    if (!settingsReady || docEl.dataset.ylpInstance !== INSTANCE) return;
     trackNavigation();
     if (redirectShorts()) return;
     const id = settings.enabled ? extensionVideoId() : null;
@@ -1874,6 +1974,7 @@
   // after Google sign-in. Start a fresh lookup with the current session.
   function onPageShow(event) {
     if (event.persisted && docEl.dataset.ylpInstance === INSTANCE && videoIdFromUrl()) {
+      consumePlayerSwitch();
       nativeVideoId = null;
       teardown();
       onNavigate();
@@ -1920,6 +2021,10 @@
   const docEl = document.documentElement;
   docEl.dataset.ylpInstance = INSTANCE;
   document.querySelectorAll("#ylp-overlay").forEach((el) => el.remove());
+  browser.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg?.type !== "nativeCheckStatus" || docEl.dataset.ylpInstance !== INSTANCE) return;
+    reply(nativeCheckStatus(msg));
+  });
   let navTimer = null;
 
   function retireIfReplaced() {
@@ -1943,13 +2048,14 @@
   document.addEventListener("yt-navigate-finish", onNavigate);
   window.addEventListener("popstate", onNavigate);
   window.addEventListener("pageshow", onPageShow);
-  window.addEventListener("pagehide", () => { if (overlay?.helperSession) teardown(); });
+  window.addEventListener("pagehide", () => { if (overlay?.helperSession || overlay?.cancelCheck) teardown(); });
   window.addEventListener("focus", onPlayerFocus);
   // Also the fallback for navigations without yt-navigate-finish.
   navTimer = setInterval(() => retireIfReplaced() || onNavigate(), 1000);
 
   browser.storage.local.get(settings).then((s) => {
     settings = s;
+    settingsReady = true;
     applyPageSettings();
     onNavigate();
   });
@@ -1960,7 +2066,7 @@
     if (changes.returnDislike) loadDislikes();
     if ((changes.sponsorBlock || changes.sbCategories || changes.sbExtras) && overlay && currentId) loadSponsorSegments(currentId);
     // Quality/caption changes are applied live by the toolbar; only restart for these.
-    if (changes.enabled) {
+    if (changes.enabled || changes.playbackSource) {
       nativeVideoId = null;
       teardown();
       onNavigate();

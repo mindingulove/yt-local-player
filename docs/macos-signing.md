@@ -29,7 +29,7 @@ with your own signing settings below.
 
 ## 2. Prepare the bundled tools
 
-On the build Mac, install Python 3.12 and npm. From the source folder run:
+On the build Mac, install Python 3.12, npm and the .NET 10 SDK. From the source folder run:
 
 ```sh
 python3 scripts/package-wasm.py

@@ -1,5 +1,6 @@
 const DEFAULTS = {
   enabled: true,
+  playbackSource: "yt-dlp",
   hideAds: true,
   hideShorts: true,
   returnDislike: true,
@@ -39,6 +40,8 @@ browser.storage.local.get(DEFAULTS).then((s) => {
       if (id === "sponsorBlock") $("sbOpts").hidden = !$(id).checked;
     });
   }
+  $("playbackSource").value = s.playbackSource === "grayjay" ? "grayjay" : "yt-dlp";
+  $("playbackSource").addEventListener("change", () => save({ playbackSource: $("playbackSource").value }));
   $("sbMode").value = s.sbMode;
   $("sbMode").addEventListener("change", () => save({ sbMode: $("sbMode").value }));
   checkHelper();

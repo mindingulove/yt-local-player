@@ -42,6 +42,7 @@ for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension
   test(`${scheme} prepares with the requesting tab’s cookies over native messaging`, async () => {
     const messages = [];
     const queries = [];
+    let cookieValue = 'fixture';
     const tab = scheme === 'moz-extension' ? { id: 2, cookieStoreId: 'container' } : { id: 2 };
     const ctx = vm.createContext({
       URLSearchParams, AbortSignal, setTimeout: fn => setImmediate(fn),
@@ -52,7 +53,7 @@ for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension
           getAll: async (query) => {
             queries.push(query);
             if (scheme === 'moz-extension' && !query.firstPartyDomain) throw Error('firstPartyDomain required');
-            return [{ name: 'session', value: 'fixture' }];
+            return [{ name: 'session', value: cookieValue }];
           },
         },
         runtime: {
@@ -73,13 +74,22 @@ for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension
     const safari = scheme === 'safari-web-extension';
     assert.equal(host, safari ? 'application.id' : 'io.github.ytlocalplayer.helper');
     assert.equal(request.type, 'prepare');
-    assert.equal((safari ? JSON.parse(request.payload) : request).cookies[0].value, 'fixture');
+    const payload = safari ? JSON.parse(request.payload) : request;
+    assert.equal(payload.cookies[0].value, 'fixture');
+    assert.equal(payload.args.browserCookieCount, 1);
+    assert.equal(payload.args.browserHasSignInMarkers, false);
     assert.equal(queries.at(-1).storeId, tab.cookieStoreId || 'private');
     assert.equal(queries.at(-1).url, url);
     if (scheme === 'moz-extension') assert.equal(queries.at(-1).firstPartyDomain, 'youtube.com');
     assert.equal((await ctx.handle(msg, { url, tab: { id: 3 } })).state, 'error');
     assert.equal((await ctx.handle(msg, { url: 'https://example.org/', tab })).state, 'error');
     assert.equal(messages.length, 1);
+    cookieValue = 'fixture-after-verification';
+    const retry = { ...msg, path: msg.path.replace('11111111-', '22222222-') };
+    assert.equal((await ctx.handle(retry, { url, tab })).state, 'downloading');
+    const retried = safari ? JSON.parse(messages.at(-1)[1].payload) : messages.at(-1)[1];
+    assert.equal(retried.cookies[0].value, cookieValue);
+    assert.equal(queries.at(-1).storeId, tab.cookieStoreId || 'private');
   });
 }
 
@@ -212,13 +222,16 @@ test('tab closure releases a prepare request even if native startup was still pe
   assert.deepEqual(calls, ['/prepare', '/release']);
 });
 
-test('blocked playback offers a one-time switch and keeps the selected source on reload and navigation', async () => {
+test('Grayjay and yt-dlp retry verification once after native playback, while ordinary errors keep the manual switch', async () => {
   const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
   const storage = new Map();
   const calls = [];
   const errors = [];
+  const prepares = [];
   const tab = new URL('https://www.youtube.com/watch?v=sample12345&t=37s');
   let helperError;
+  let source, checks;
+  const nativeVideo = { readyState: 4, currentTime: 49, played: { length: 1 }, buffered: { length: 0 }, play: async () => {} };
   function load() {
     const context = vm.createContext({
       URL, URLSearchParams, AbortController, crypto, clearTimeout, clearInterval,
@@ -227,29 +240,38 @@ test('blocked playback offers a one-time switch and keeps the selected source on
       sessionStorage: {
         getItem: (key) => storage.get(key),
         setItem: (key, value) => storage.set(key, value),
+        removeItem: (key) => storage.delete(key),
       },
-      document: { querySelector: () => ({ appendChild() {}, classList: { add() {} } }) },
+      document: { body: { appendChild(value) { value.isConnected = true; } },
+        querySelector: () => ({ appendChild() {}, classList: { add() {}, contains: () => false },
+          querySelector: () => nativeVideo }) },
       browser: { runtime: { sendMessage: async ({path}) => {
         calls.push(path.split('?')[0]);
-        if (path.startsWith('/prepare')) return { state: 'error', ...helperError };
+        if (path.startsWith('/prepare')) {
+          prepares.push(new URL(path, tab).searchParams);
+          return { state: 'error', ...helperError };
+        }
       } } },
       YLP: {
         getPageInfo: () => ({ signedIn: false }),
         getLoginState: () => false,
         getWasmPlayer: async (id) => { calls.push(id); return { ok: false, reason: 'No stream' }; },
       },
-      errors,
+      errors, source, check: (_player, _id, alreadyRetried) => { checks++; return Promise.resolve(!alreadyRetried); },
     });
     vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
-      settings.source = 'helper';
+      settings.playbackSource = source;
       buildOverlay = () => ({
         video: { currentTime: 0, pause() {}, load() {}, removeAttribute() {}, addEventListener() {} },
         root: { style: { setProperty() {} } }, toolbar: { querySelectorAll: () => [] },
         controls: { setStoryboard() {}, refreshTimeline() {} },
       });
       mark = suppressYouTube = loadSponsorSegments = buildToolbar = refreshAccountLink = () => {};
-      h = (tag, props, ...children) => ({ ...props, children, addEventListener() {} });
+      h = (tag, props, ...children) => ({ ...props, children, addEventListener() {}, remove() {} });
       setStatus = (...items) => errors.push(items);
+      teardown = () => { overlay = currentId = null; };
+      backgroundVerification = check;
+      onNavigate = () => { const id = extensionVideoId(); if (id && id !== currentId) return setup(id); };
       consumePlayerSwitch();
       globalThis.app = { setup, extensionVideoId };
     })();`, context);
@@ -257,25 +279,42 @@ test('blocked playback offers a one-time switch and keeps the selected source on
   }
   for (helperError of [
     { code: 'verification_required', error: 'Verification required.' },
+    { code: 'sign_in_required', error: 'Sign in required.' },
     { code: 'rate_limited', error: 'Too many requests.' },
     { error: 'YouTube requires verification for this helper request.' },
   ]) {
+    storage.clear();
+    source = helperError.code === 'sign_in_required' ? 'yt-dlp' : 'grayjay';
+    nativeVideo.paused = true;
+    nativeVideo.buffered.length = 0;
+    checks = 0;
     storage.set('ylp-helper-verification', '1'); // Old installations may still have this flag.
-    calls.length = errors.length = 0;
+    calls.length = errors.length = prepares.length = 0;
     tab.search = '?v=sample12345&t=37s';
     const originalUrl = tab.href;
-    tab.assign = href => { tab.href = href; };
+    tab.replace = tab.assign = href => { tab.href = href; };
     const app = load();
     await app.setup('sample12345');
     await new Promise(setImmediate);
+    assert.equal(tab.href, originalUrl, 'the requesting page stays in place');
+    if (['verification_required', 'sign_in_required'].includes(helperError.code)) {
+      assert.equal(checks, 2, 'the second refusal waits for fresh verification');
+      assert.deepEqual(calls, ['/prepare', '/release', '/prepare', '/release']);
+      assert.equal(prepares[1].get('start'), '37', 'keep original watch position');
+      assert.equal(prepares[1].get('source') || 'yt-dlp', source);
+      assert.notEqual(prepares[1].get('session'), prepares[0].get('session'));
+      assert.equal(app.extensionVideoId(), 'sample12345', 'second refusal keeps the selected player');
+      assert.match(errors.at(-1)[0].children[0], /background check could not finish/);
+      continue;
+    }
+    assert.equal(checks, 0);
     assert.deepEqual(calls, ['/prepare', '/release']);
-    assert.equal(tab.href, originalUrl);
     const buttons = errors.at(-1).at(-1).children;
     assert.deepEqual(Array.from(buttons, b => b.children[0]), ['Retry', 'Use YouTube player']);
     buttons[1].onclick();
     const native = load();
     assert.equal(native.extensionVideoId(), null);
-    assert.equal(tab.href, originalUrl, 'handoff removed from history');
+    assert.equal(tab.href, originalUrl);
     assert.equal(load().extensionVideoId(), 'sample12345', 'reload uses selected source');
     tab.searchParams.set('v', 'sample67890');
     assert.equal(native.extensionVideoId(), 'sample67890');
@@ -285,6 +324,98 @@ test('blocked playback offers a one-time switch and keeps the selected source on
     await new Promise(setImmediate);
     assert.deepEqual(calls, ['/prepare', '/release', '/prepare', '/release']);
   }
+});
+
+test('a silent verification tab uses its owner’s window and Firefox container, and closes on disconnect', async () => {
+  for (const scheme of ['safari-web-extension', 'moz-extension']) {
+    let connect, disconnect, created;
+    const updates = [], removed = [];
+    const event = { addListener() {}, removeListener() {} };
+    const owner = { windowId: 7, incognito: true, cookieStoreId: 'firefox-private' };
+    const browser = {
+      runtime: { getURL: () => scheme + '://fixture/', onMessage: event, onConnect: { addListener: fn => { connect = fn; } } },
+      tabs: { onRemoved: event, onUpdated: event,
+        create: async opts => { created = opts; return { ...owner, active: false, id: 9 }; },
+        update: async (id, opts) => { assert.equal(id, 9); updates.push(opts); },
+        remove: async id => { removed.push(id); } },
+    };
+    vm.runInContext(background, vm.createContext({ browser, crypto, URL }));
+    connect({ name: 'yt-check:sample12345', sender: { frameId: 0, tab: owner, url: 'https://www.youtube.com/watch?v=sample12345' },
+      onMessage: event, onDisconnect: { addListener: fn => { disconnect = fn; } } });
+    await new Promise(setImmediate);
+    assert.equal(created.active, false);
+    assert.equal(created.windowId, owner.windowId);
+    assert.equal(created.cookieStoreId, scheme === 'moz-extension' ? owner.cookieStoreId : undefined);
+    assert.equal(updates[0].muted, true);
+    assert.match(updates[1].url, /^https:\/\/www\.youtube\.com\/watch\?v=sample12345#ylp-check=/);
+    disconnect();
+    assert.deepEqual(removed, [9]);
+  }
+});
+
+test('Grayjay choice survives a fresh watch page and uses the requesting private store', async () => {
+  const url = 'https://www.youtube.com/watch?v=sample12345';
+  const native = [];
+  const ctx = vm.createContext({
+    URLSearchParams, AbortSignal,
+    fetch: async url => {
+      assert.equal(url, 'http://127.0.0.1:8765/ping');
+      return { ok: true, json: async () => ({ ok: true, sources: ['yt-dlp', 'grayjay'] }) };
+    },
+    browser: {
+      cookies: { getAll: async query => {
+        assert.equal(query.storeId, 'private');
+        assert.match(query.url, /youtube\.com\/watch\?v=sample/);
+        return [{ name: 'PREF', value: 'fixture' }];
+      } },
+      runtime: {
+        getURL: () => 'chrome-extension://fixture/',
+        onMessage: { addListener() {} },
+        sendNativeMessage: async (_, request) => {
+          native.push(request);
+          return { result: { state: 'downloading' } };
+        },
+      },
+    },
+  });
+  vm.runInContext(background, ctx);
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const stored = {};
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, addEventListener(event, fn) { this[event] = fn; }, append() {} });
+    return elements.get(id);
+  }
+  const storage = { local: { get: async defaults => ({ ...defaults, ...stored }), set: values => Object.assign(stored, values) } };
+  vm.runInNewContext(readFileSync(join(__dirname, '../extension/popup.js'), 'utf8'), {
+    document: { getElementById: element, createElement: () => element('category') },
+    browser: { storage, runtime: { sendMessage: async () => ({ ok: true }) } },
+  });
+  await new Promise(setImmediate);
+  const picker = element('playbackSource');
+  assert.equal(picker.value, 'yt-dlp');
+  picker.value = 'grayjay';
+  picker.change();
+  for (const videoId of ['sample12345', 'sample67890']) {
+    const contentCtx = vm.createContext({
+      URLSearchParams, crypto, clearTimeout, setTimeout: () => 1, videoId,
+      browser: { storage, runtime: { sendMessage: msg => ctx.handle(msg, { url, tab: { id: 7, cookieStoreId: 'private' } }) } },
+    });
+    vm.runInContext(content.slice(0, content.indexOf('  // Only one copy of this script')) + `
+      globalThis.play = async () => {
+        settings = await browser.storage.local.get(settings);
+        currentId = videoId;
+        info = {};
+        overlay = {video:{pause(){}, load(){}, removeAttribute(){}}, controls:{setStoryboard(){}, refreshTimeline(){}}};
+        buildToolbar = h = setStatus = () => {};
+        await playViaHelper(videoId, 0);
+      };
+    })();`, contentCtx);
+    await contentCtx.play();
+  }
+  assert.deepEqual(native.map(r => [r.args.v, r.args.source, r.cookies[0].value]), [
+    ['sample12345', 'grayjay', 'fixture'], ['sample67890', 'grayjay', 'fixture'],
+  ]);
 });
 
 test('a refused media stream retries once at 480p without changing the quality preference', async () => {

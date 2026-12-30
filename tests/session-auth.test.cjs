@@ -13,6 +13,30 @@ const playable = (id) => ({
 });
 const blocked = { playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' } };
 
+test('background check follows content playability without starting media or waiting for an ad', () => {
+  const id = 'sample12345';
+  let listener, response = blocked, ad = false;
+  const player = { getPlayerResponse: () => response, classList: { contains: () => ad } };
+  const window = { ytInitialPlayerResponse: playable(id) };
+  const document = { querySelector: () => player, addEventListener: (_, callback) => { listener = callback; } };
+  runInContext(pageSession, createContext({ window, document }));
+  function ready() {
+    const attributes = new Map([['data-video-id', id], ['data-check-playability', '']]);
+    listener({ target: { localName: 'template', dataset: { videoId: id },
+      hasAttribute: k => attributes.has(k), setAttribute: (k, v) => attributes.set(k, v) } });
+    return attributes.has('data-playable');
+  }
+  assert.equal(ready(), false, 'current verification response takes precedence');
+  response = playable('differentId');
+  assert.equal(ready(), false, 'another video cannot unlock this check');
+  ad = true;
+  assert.equal(ready(), true, 'watch content is already playable during the ad');
+  window.ytInitialPlayerResponse = blocked;
+  assert.equal(ready(), false, 'playability of the ad alone is insufficient');
+  response = playable(id);
+  assert.equal(ready(), true);
+});
+
 function client(respond, options = {}) {
   const config = {
     VISITOR_DATA: 'visitor',

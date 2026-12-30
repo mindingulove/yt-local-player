@@ -1,0 +1,3 @@
+yt-dlp[default,deno]==2026.12.12
+deno==2.9.10
+bgutil-ytdlp-pot-provider==2.0.2

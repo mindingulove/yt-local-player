@@ -34,6 +34,33 @@ class HelperCacheTests(unittest.TestCase):
             self.assertEqual(len(data.strip().splitlines()), 2)
             self.assertEqual(list(stream.folder.iterdir()), [])
 
+    def test_grayjay_receives_only_its_session_on_stdin_for_playback_and_exports(self):
+        with tempfile.TemporaryDirectory() as root:
+            stream = server.Stream(root)
+            stream.source = "grayjay"
+            stream.cookies = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\tfixture\n"
+            script = "import sys; print(sys.stdin.buffer.read().decode()); print(sys.argv[1:])"
+            for offset in ("12", "0"):
+                args = [sys.executable, "-c", script, offset]
+                with stream.start_source(args, subprocess.PIPE) as reader:
+                    out, err = reader.communicate(timeout=5)
+                    self.assertEqual(reader.returncode, 0)
+                    self.assertIn(stream.cookies, out)
+                    self.assertNotIn("fixture", str(reader.args))
+                    self.assertEqual(err, b"")
+
+    def test_sabr_and_403_report_runtime_or_provider_without_masking_verification(self):
+        with tempfile.TemporaryDirectory() as root:
+            stream = server.Stream(root)
+            sabr = b"[debug] YouTube is forcing SABR streaming for this client\n"
+            forbidden = b"ERROR: HTTP Error 403: Forbidden\n"
+            stream.read_diagnostic(io.BytesIO(sabr + forbidden))
+            self.assertIn("GVS PO token provider", stream.reason)
+            stream.read_diagnostic(io.BytesIO(sabr + b"[debug] JS runtimes: none\n" + forbidden))
+            self.assertIn("Deno", stream.reason)
+            stream.read_diagnostic(io.BytesIO(sabr + forbidden + b"ERROR: Sign in to confirm you're not a bot\n"))
+            self.assertEqual(stream.reason, server.VERIFICATION_MESSAGE)
+
     def test_native_browser_host_delivers_cookie_to_standalone_stream(self):
         with patch.dict(os.environ, YTLP_PORT="0"):
             player = server.PlayerServer()
@@ -72,6 +99,59 @@ class HelperCacheTests(unittest.TestCase):
             stream.cookies = b"fixture"
             self.assertEqual(stream.status("http://fixture")["code"], "verification_required")
             self.assertIn("received this tab", stream.status("http://fixture")["error"])
+
+    def test_grayjay_sign_in_and_captcha_have_distinct_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            for label, code in [(b"sign in required", "sign_in_required"),
+                                (b"captcha challenge", "verification_required")]:
+                with self.subTest(code=code):
+                    stream = server.Stream(root)
+                    stream.read_diagnostic(io.BytesIO(b"ERROR: Grayjay: " + label + b"\n"))
+                    stream.error = stream.reason
+                    self.assertEqual(stream.status("http://fixture")["code"], code)
+
+    def test_diagnostics_survive_release_and_restart_without_secrets(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, YTLP_PORT="0"):
+            directory = Path(temp) / "logs"
+            host = server.PlayerServer(directory)
+            key = str(uuid4())
+            cookie = dict(domain=".youtube.com", name="LOGIN_INFO", value="secret-fixture-value",
+                          path="/", secure=True, hostOnly=False)
+            try:
+                with patch.object(server.Stream, "start"):
+                    host.prepare({"v": "sample12345", "session": key, "browser": "safari",
+                                  "background": True, "signedIn": True, "browserCookieCount": 3,
+                                  "browserHasSignInMarkers": True},
+                                 [cookie, dict(cookie, name="SAPISID"), dict(cookie, domain="example.org")])
+                stream = host.sessions.pop(key)
+                stream.read_diagnostic(io.BytesIO(
+                    b"[debug] [youtube] Found YouTube account cookies\n"
+                    b"[debug] signed URL https://example.org/?token=secret-fixture-value\n"
+                    b"WARNING: The provided YouTube account cookies are no longer valid.\n"
+                    b"ERROR: [youtube] sample12345: Sign in to confirm you're not a bot\n"))
+                stream.error = stream.reason
+                ref = stream.status("http://fixture")["diagnosticId"]
+                stream.close()
+            finally:
+                host.server_close()
+                host.cleanup()
+                server.atexit.unregister(host.cleanup)
+            server.record_event(directory, "helper_started", mode="safari")
+            path = directory / "playback.jsonl"
+            text = path.read_text()
+            rows = [json.loads(line) for line in text.splitlines()]
+            events = [row for row in rows if row.get("ref") == ref]
+            self.assertEqual([events[0][k] for k in ("browser_cookie_count", "received", "accepted")], [3, 3, 2])
+            self.assertIs(events[0]["jar_has_sign_in_markers"], True)
+            self.assertEqual([row["signal"] for row in events[1:]], [
+                "downloader_recognized_account_cookies", "cookies_no_longer_valid", "bot_check"])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            for private in (key, stream.ticket, "secret-fixture-value", "sample12345", "https://", "SAPISID"):
+                self.assertNotIn(private, text)
+            with patch.object(server, "LOG_LIMIT", path.stat().st_size):
+                server.record_event(directory, "helper_started", mode="standalone")
+            self.assertEqual((directory / "playback.jsonl.1").read_text(), text)
+            self.assertEqual(json.loads(path.read_text())["mode"], "standalone")
 
     def test_local_playlist_boundaries_and_new_segments(self):
         with tempfile.TemporaryDirectory() as root:

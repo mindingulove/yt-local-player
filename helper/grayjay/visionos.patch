@@ -1,0 +1,41 @@
+--- YoutubeScript.js
++++ YoutubeScript.js
+@@ -125,5 +125,5 @@
+ const USER_AGENT_TVHTML5_EMBED = "Mozilla/5.0 (CrKey armv7l 1.5.16041) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/31.0.1650.0 Safari/537.36";
+ const USER_AGENT_IOS_PRODUCER = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+-const USER_AGENT_VISIONOS = "com.google.visionos.youtube/1.04 (RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US) gzip";
++const USER_AGENT_VISIONOS = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+ const USER_AGENT_TV_SAMSUNG = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1";
+ 
+@@ -261,10 +261,10 @@
+ 	VISIONOS: {
+ 		UserAgent: USER_AGENT_VISIONOS,
+-		Version: "1.04",
++		Version: "1.02",
+ 		ClientName: 101,
+ 
+ 		ContextClient: {
+ 			"clientName": "VISIONOS",
+-			"clientVersion": "1.04",
++			"clientVersion": "1.02",
+ 			"deviceMake": "Apple",
+ 			"deviceModel": "RealityDevice17,1",
+@@ -1599,5 +1599,5 @@
+ 
+ 							if(useBatchVerify) {
+-								possibleSources.push({
++								possibleSources.unshift({
+ 									name: "VisionOS",
+ 									descriptor: newDescriptor
+@@ -7746,4 +7746,4 @@
+ 	const result = {
+ 		"Accept-Language": "en-US",
+-		"x-goog-authuser": "0",
++		"x-goog-authuser": String(clientContext.SESSION_INDEX ?? 0),
+ 		"x-goog-pageid": clientContext.DELEGATED_SESSION_ID,
+@@ -8569,4 +8569,5 @@
+ 				"deviceMake": clients.VISIONOS.ContextClient.deviceMake,
+ 				"deviceModel": clients.VISIONOS.ContextClient.deviceModel,
++				"userAgent": clients.VISIONOS.ContextClient.userAgent,
+ 				//"platform": "MOBILE",
+ 				"osName": clients.VISIONOS.ContextClient.osName,

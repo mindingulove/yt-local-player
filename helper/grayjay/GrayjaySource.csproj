@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- Fetch the portable runtime pack, including its single-file host. -->
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(GrayjaySources)/engine/Grayjay.Engine/Grayjay.Engine.csproj" />
+    <PackageReference Include="Microsoft.ClearScript.V8.Native.$(RuntimeIdentifier)" Version="7.4.5" />
+  </ItemGroup>
+  <Target Name="StageV8Runtime" AfterTargets="Publish">
+    <ItemGroup>
+      <V8Library Include="$(NuGetPackageRoot)/microsoft.clearscript.v8.native.$(RuntimeIdentifier)/7.4.5/runtimes/$(RuntimeIdentifier)/native/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(V8Library)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>
