@@ -409,8 +409,21 @@
     if (location.pathname === "/signin" && verificationHandoff?.key === msg.key) return "challenge";
     if (location.pathname !== "/watch") return "waiting";
     if (!verificationHandoff || verificationHandoff.key !== msg.key || videoIdFromUrl() !== msg.id) return "left";
+    return watchVerificationStatus(msg.id);
+  }
+
+  function watchVerificationStatus(id) {
+    if (videoIdFromUrl() !== id) return "waiting";
+    for (const frame of document.querySelectorAll('iframe[src*="/recaptcha/"]')) {
+      const url = new URL(frame.src);
+      const box = frame.getBoundingClientRect();
+      if (url.protocol === "https:" && ["www.google.com", "www.recaptcha.net"].includes(url.hostname) &&
+          url.pathname.endsWith("/bframe") && box.width > 0 && box.height > 0 &&
+          box.right > 0 && box.bottom > 0 && box.left < innerWidth && box.top < innerHeight &&
+          getComputedStyle(frame).visibility === "visible") return "challenge";
+    }
     const node = document.createElement("template");
-    node.dataset.videoId = msg.id;
+    node.dataset.videoId = id;
     node.setAttribute("data-check-playability", "");
     document.documentElement.appendChild(node);
     try {
@@ -420,31 +433,87 @@
     } finally { node.remove(); }
   }
 
-  function backgroundVerification(player, id, alreadyRetried) {
+  function backgroundVerification(player, id, alreadyRetried, ref) {
     return new Promise(resolve => {
-      let canRetry = !alreadyRetried;
-      const port = browser.runtime.connect({ name: "yt-check:" + id });
-      const finish = ready => {
+      let port = null, reconnectAt = 0, delay = 2000, shown = "";
+      let showingWatchPrompt = false;
+      const observedChallenge = new Set();
+      const failures = {
+        closed: "The check tab closed.",
+        navigated: "The check tab left this video.",
+        context_unavailable: "The browser could not keep the check tab inactive in this profile.",
+        tab_unavailable: "The browser could not open the check tab.",
+        watch_changed: "The browser reported a different watch page.",
+        disconnected: "The background connection ended.",
+      };
+      function report(stage, text, action) {
+        if (shown === stage) return;
+        shown = stage;
+        setStatus(h("div", {}, text), action);
+        if (/^[0-9a-f]{10}$/.test(ref)) {
+          void helper(`/check-event?ref=${ref}&stage=${stage}`).catch(() => {});
+        }
+      }
+      function finish(ready) {
         if (player.cancelCheck !== cancel) return;
         player.cancelCheck = null;
-        clearInterval(poll);
-        clearTimeout(prompt);
-        port.disconnect();
+        if (showingWatchPrompt) document.documentElement.classList.remove("ylp-show-verification");
+        clearInterval(timer);
+        const previous = port;
+        port = null;
+        previous?.disconnect();
         resolve(ready);
-      };
+      }
       const cancel = () => finish(false);
       player.cancelCheck = cancel;
-      port.onMessage.addListener(status => {
-        if (status === "challenge") canRetry = true;
-        if (status === "ready" && canRetry) finish(true);
-      });
-      port.onDisconnect.addListener(cancel);
-      const poll = setInterval(() => port.postMessage("poll"), 1000);
-      const prompt = setTimeout(() => {
-        setStatus(h("div", {}, alreadyRetried ? "Waiting for YouTube to confirm verification again." : "Waiting for YouTube in a background tab."),
-          button("Open YouTube check", () => port.postMessage("show")));
-      }, 6000);
-      setStatus(h("div", {}, "Checking playback in the background…"));
+      function observe(status, view) {
+        if (status === "challenge") {
+          observedChallenge.add(view);
+          if (port) report("challenge", "YouTube is asking for verification. Playback will retry when it clears.",
+            button("Open YouTube check", () => send("show")));
+          else report("challenge", "YouTube is asking for verification in this tab. Playback will retry when it clears.",
+            button("View YouTube prompt", () => {
+              showingWatchPrompt = true;
+              document.documentElement.classList.add("ylp-show-verification");
+            }));
+        } else if (status === "ready" && (!alreadyRetried || observedChallenge.has(view))) {
+          report("confirmed", "YouTube reports the video is playable. Retrying…");
+          finish(true);
+        }
+      }
+      function disconnected(connection, reason) {
+        if (port !== connection || player.cancelCheck !== cancel) return;
+        port = null;
+        connection?.disconnect();
+        reconnectAt = Date.now() + delay;
+        delay = Math.min(delay * 2, 60000);
+        if (!Object.hasOwn(failures, reason)) reason = "disconnected";
+        report(reason, failures[reason] + " Checking this tab and reconnecting automatically.");
+      }
+      function send(action) {
+        try { port?.postMessage(action); }
+        catch { disconnected(port, "disconnected"); }
+      }
+      function connect() {
+        try {
+          const connection = browser.runtime.connect({ name: "yt-check:" + id });
+          port = connection;
+          connection.onDisconnect.addListener(() => disconnected(connection, "disconnected"));
+          connection.onMessage.addListener(status => {
+            if (port !== connection) return;
+            if (status?.failure) return disconnected(connection, status.failure);
+            observe(status, "background");
+          });
+          report("checking", alreadyRetried ? "Waiting for a new verification response from YouTube." : "Checking playback in the background…",
+            button("Open YouTube check", () => send("show")));
+        } catch { disconnected(port, "disconnected"); }
+      }
+      const timer = setInterval(() => {
+        if (port) return send("poll");
+        observe(watchVerificationStatus(id), "watch");
+        if (player.cancelCheck === cancel && !showingWatchPrompt && Date.now() >= reconnectAt) connect();
+      }, 1000);
+      connect();
     });
   }
 
@@ -1442,7 +1511,7 @@
           if (videoIdFromUrl() !== id || player.mini) {
             return showError("YouTube requires verification.", String(error.message || error), ...buttons);
           }
-          const ready = await backgroundVerification(player, id, options.checkedNative).catch(() => false);
+          const ready = await backgroundVerification(player, id, options.checkedNative, state.diagnosticId);
           if (overlay !== player || currentId !== id || player.helperSession || player.checkGeneration !== generation) return;
           if (ready) return playViaHelper(id, position, { ...options, paused: wasPaused, checkedNative: true });
           return showPlayerActions("The background check could not finish.", String(error.message || error), buttons);

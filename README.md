@@ -187,11 +187,16 @@ check tab closes and the original player automatically retries
 with fresh cookies at the original position. If the helper is challenged again,
 the selected player stays open and waits for a fresh sign-in or verification
 response followed by a playable response before retrying.
+If the browser drops the check connection, the extension monitors the watch
+page and reconnects automatically. A visible YouTube verification prompt
+requires user input. Playback retries when YouTube reports the video is playable.
 
 ### Playback diagnostics
 
 The helper retains local diagnostics after a tab closes or the browser restarts.
 Match the **Log ID** on a playback error to the `ref` field in `playback.jsonl`.
+Entries named `verification_check` record check progress and browser failures
+under that same ID using fixed labels.
 For Safari on macOS, open the extension’s container in
 `~/Library/Containers/<extension bundle ID>/Data/Library/Logs/YT Local Player/`.
 Chrome and Firefox share the standalone helper log in `~/Library/Logs/YT Local Player/`

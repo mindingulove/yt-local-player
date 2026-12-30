@@ -20,7 +20,8 @@
 #ylp-overlay .ylp-status { background: rgba(0,0,0,.65); padding: 10px 16px; border-radius: 12px; }
 
 /* Keep the native player hidden while our media and controls mount. */
-html.ylp-watch #movie_player > :where(:not(#ylp-overlay)) { visibility: hidden !important; }
+html.ylp-watch:not(.ylp-show-verification) #movie_player > :where(:not(#ylp-overlay)) { visibility: hidden !important; }
+html.ylp-show-verification #ylp-overlay { display: none; }
 #ylp-overlay .ylp-account { position: absolute; top: 12px; right: 12px; padding: 7px 14px; border-radius: 16px; background: #333; color: white; text-decoration: none; font: 500 14px/20px system-ui; z-index: 2; }
 #ylp-overlay.ylp-idle .ylp-account:not(:focus) { opacity: 0; }
 #ylp-overlay.ylp-idle:has(.ylp-status:not([hidden])) :is(.ylp-account, .ylp-controls) { opacity: 1; pointer-events: auto; cursor: pointer !important; }
@@ -87,7 +88,7 @@ button:has(> .ylp-native-dislikes) { width: auto !important; padding-left: 12px 
 #ylp-overlay > .ylp-toolbar { position: absolute; top: 10px; left: 10px; }
 #ylp-overlay > .ylp-toolbar button, #ylp-overlay > .ylp-toolbar select { background: rgba(0,0,0,.6); color: #fff; }
 /* hide YouTube's own player UI (ads included) behind ours */
-#movie_player.ylp-active > :where(:not(#ylp-overlay)) { visibility: hidden !important; }
+html:not(.ylp-show-verification) #movie_player.ylp-active > :where(:not(#ylp-overlay)) { visibility: hidden !important; }
 
 /* SponsorBlock skip notice */
 #ylp-overlay .ylp-toast {

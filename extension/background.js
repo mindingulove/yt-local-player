@@ -57,7 +57,8 @@ const helperPath = new RegExp(`^/(?:ping|release\\?session=${sessionPattern}|sta
 const tabSessions = new Map();
 const preparing = new Map();
 async function helperRequest(path) {
-  if (!helperPath.test(path)) return { state: "error", error: "Invalid helper request." };
+  const checkEvent = /^\/check-event\?ref=[0-9a-f]{10}&stage=(checking|challenge|confirmed|closed|navigated|context_unavailable|tab_unavailable|watch_changed|disconnected)$/;
+  if (!helperPath.test(path) && !checkEvent.test(path)) return { state: "error", error: "Invalid helper request." };
   const bundled = browser.runtime.getURL("").startsWith("safari-web-extension:");
   let connecting;
   try {
@@ -202,16 +203,15 @@ browser.runtime.onConnect?.addListener(port => {
   if (!port.name.startsWith("yt-check:")) return;
   const id = port.name.slice("yt-check:".length);
   const owner = port.sender?.tab;
-  const url = new URL(port.sender?.url || "about:blank");
-  if (!owner || port.sender.frameId > 0 || !/^https:\/\/(www|m)\.youtube\.com$/.test(url.origin) ||
-      url.pathname !== "/watch" || url.searchParams.get("v") !== id || !/^[\w-]{11}$/.test(id)) {
+  const url = new URL(owner?.url || port.sender?.url || "about:blank");
+  if (!owner || port.sender.frameId > 0 || !/^https:\/\/(www|m)\.youtube\.com$/.test(url.origin) || !/^[\w-]{11}$/.test(id)) {
     port.disconnect();
     return;
   }
   const key = crypto.randomUUID();
   let tab, closed = false, checking = false;
-  function end() {
-    if (!closed) port.disconnect();
+  function end(reason) {
+    if (!closed) port.postMessage({ failure: reason });
     cleanup();
   }
   function cleanup() {
@@ -225,16 +225,21 @@ browser.runtime.onConnect?.addListener(port => {
     }
   }
   function removed(tabId) {
-    if (tabId === tab?.id) { tab = null; end(); }
+    if (tabId === tab?.id) { tab = null; end("closed"); }
   }
   function navigated(tabId, change) {
     if (tabId !== tab?.id || !change.url || change.url === "about:blank") return;
     const next = new URL(change.url);
-    if (next.hostname === "accounts.google.com" || (next.origin === url.origin &&
+    if (next.protocol === "https:" && (next.hostname === "accounts.google.com" ||
+        (next.hostname === "www.google.com" && next.pathname.startsWith("/sorry/")))) {
+      port.postMessage("challenge");
+      return;
+    }
+    if ((next.origin === url.origin &&
         (next.pathname !== "/watch" || next.searchParams.get("v") === id))) return;
     // The user has repurposed the tab. Relinquish it without closing it.
     tab = null;
-    end();
+    end("navigated");
   }
   port.onDisconnect.addListener(cleanup);
   browser.tabs.onRemoved.addListener(removed);
@@ -250,20 +255,27 @@ browser.runtime.onConnect?.addListener(port => {
     try {
       const status = await browser.tabs.sendMessage(tab.id, { type: "nativeCheckStatus", id, key }, { frameId: 0 });
       if (closed) return;
-      if (status === "left") { tab = null; end(); }
+      if (status === "left") { tab = null; end("navigated"); }
       else if (status === "ready" || status === "challenge") port.postMessage(status);
     } catch { /* The check tab may be loading or on YouTube's sign-in page. */ }
     finally { checking = false; }
   });
   (async () => {
+    // Safari can retain the original document URL on a message port after
+    // YouTube navigates to a watch page without reloading the document.
+    const current = browser.tabs.get && Number.isInteger(owner.id) ? await browser.tabs.get(owner.id) : owner;
+    const watchPage = new URL(current.url || url.href);
+    if (closed) return;
+    if (watchPage.origin !== url.origin || watchPage.pathname !== "/watch" || watchPage.searchParams.get("v") !== id) return end("watch_changed");
     const options = { active: false, windowId: owner.windowId, url: "about:blank" };
     if (browser.runtime.getURL("").startsWith("moz-extension:")) {
       if (!owner.cookieStoreId) throw new Error("Missing Firefox cookie store");
       options.cookieStoreId = owner.cookieStoreId;
     }
     tab = await browser.tabs.create(options);
-    if (closed || tab.active || tab.windowId !== owner.windowId || tab.incognito !== owner.incognito ||
-        (options.cookieStoreId && tab.cookieStoreId !== options.cookieStoreId)) return end();
+    if (closed) return cleanup();
+    if (tab.active || tab.windowId !== owner.windowId || tab.incognito !== owner.incognito ||
+        (options.cookieStoreId && tab.cookieStoreId !== options.cookieStoreId)) return end("context_unavailable");
     // Navigate only after the browser has created the tab in the right context.
     const watch = new URL("/watch", url.origin);
     watch.searchParams.set("v", id);
@@ -273,7 +285,7 @@ browser.runtime.onConnect?.addListener(port => {
     await browser.tabs.update(tab.id, { muted: true }).catch(() => {});
     if (closed || !tab) return;
     await browser.tabs.update(tab.id, { url: watch.href });
-  })().catch(end);
+  })().catch(() => end("tab_unavailable"));
 });
 
 function handle(msg, sender) {

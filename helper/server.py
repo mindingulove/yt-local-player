@@ -506,6 +506,12 @@ class Handler(BaseHTTPRequestHandler):
                                "sources": ["yt-dlp", "grayjay"] if os.access(GRAYJAY, os.X_OK) else ["yt-dlp"]})
         if self.headers.get("X-YLP-Helper") is None:
             return self.reply({"error": "Extension request required"}, 403)
+        if url.path == "/check-event":
+            match = re.fullmatch(r"ref=([0-9a-f]{10})&stage=(checking|challenge|confirmed|closed|navigated|context_unavailable|tab_unavailable|watch_changed|disconnected)", url.query)
+            if not match:
+                return self.reply({"error": "Invalid check event"}, 400)
+            record_event(self.server.log_dir, "verification_check", ref=match[1], stage=match[2])
+            return self.reply({"ok": True})
         if self.server.secret and url.path == "/prepare":
             return self.reply({"state": "error", "error": "Start playback through the tab’s native session."}, 400)
         args = parse_qs(url.query)

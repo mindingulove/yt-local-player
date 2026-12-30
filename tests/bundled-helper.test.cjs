@@ -326,6 +326,38 @@ test('Grayjay and yt-dlp retry verification once after native playback, while or
   }
 });
 
+test('a lost verification port reconnects and retries only after a new challenge clears', async () => {
+  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+  const checker = content.slice(content.indexOf('  function backgroundVerification('), content.indexOf('  const btnRetry'));
+  let now = 0, tick, receive, drop, connections = 0;
+  const stages = [];
+  const context = vm.createContext({
+    Date: { now: () => now }, setInterval: fn => { tick = fn; return 1; }, clearInterval() {},
+    helper: async path => stages.push(new URL(path, 'http://fixture').searchParams.get('stage')),
+    setStatus() {}, button() {}, h() {}, watchVerificationStatus: () => 'ready',
+    browser: { runtime: { connect() {
+      connections++;
+      return { onMessage: { addListener: fn => { receive = fn; } }, onDisconnect: { addListener: fn => { drop = fn; } },
+        disconnect() {}, postMessage() {} };
+    } } },
+  });
+  vm.runInContext(checker, context);
+  const result = context.backgroundVerification({}, 'sample12345', true, '123456789a');
+  drop();
+  tick();
+  assert.equal(connections, 1);
+  assert.ok(!stages.includes('confirmed'), 'previously playable watch page cannot confirm a new challenge');
+  now = 2000;
+  tick();
+  assert.equal(connections, 2);
+  receive('ready');
+  assert.ok(!stages.includes('confirmed'));
+  receive('challenge');
+  receive('ready');
+  assert.equal(await result, true);
+  assert.deepEqual(stages, ['checking', 'disconnected', 'checking', 'challenge', 'confirmed']);
+});
+
 test('a silent verification tab uses its owner’s window and Firefox container, and closes on disconnect', async () => {
   for (const scheme of ['safari-web-extension', 'moz-extension']) {
     let connect, disconnect, created;
@@ -334,13 +366,13 @@ test('a silent verification tab uses its owner’s window and Firefox container,
     const owner = { windowId: 7, incognito: true, cookieStoreId: 'firefox-private' };
     const browser = {
       runtime: { getURL: () => scheme + '://fixture/', onMessage: event, onConnect: { addListener: fn => { connect = fn; } } },
-      tabs: { onRemoved: event, onUpdated: event,
+      tabs: { onRemoved: event, onUpdated: event, get: async () => ({ ...owner, url: 'https://www.youtube.com/watch?v=sample12345' }),
         create: async opts => { created = opts; return { ...owner, active: false, id: 9 }; },
         update: async (id, opts) => { assert.equal(id, 9); updates.push(opts); },
         remove: async id => { removed.push(id); } },
     };
     vm.runInContext(background, vm.createContext({ browser, crypto, URL }));
-    connect({ name: 'yt-check:sample12345', sender: { frameId: 0, tab: owner, url: 'https://www.youtube.com/watch?v=sample12345' },
+    connect({ name: 'yt-check:sample12345', sender: { frameId: 0, tab: { ...owner, id: 4 }, url: 'https://www.youtube.com/' },
       onMessage: event, onDisconnect: { addListener: fn => { disconnect = fn; } } });
     await new Promise(setImmediate);
     assert.equal(created.active, false);
