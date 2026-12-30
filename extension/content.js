@@ -28,8 +28,6 @@
   let pollTimer = null;
   let suppressTimer = null;
   let nativeVideoId = null;
-  let verificationHandoff = null;
-  const VERIFY_KEY = "ylp-verification-return";
   const previousMute = new WeakMap();
   function muteNative(video) {
     if (!previousMute.has(video)) previousMute.set(video, { muted: video.muted, defaultMuted: video.defaultMuted });
@@ -70,36 +68,18 @@
   // clean URL in history lets reloads and shared links use the selected source.
   function consumePlayerSwitch() {
     const url = new URL(location.href);
-    // A YouTube sign-in redirect can replace the watch history entry and
-    // drop its timestamp. Keep only the video and position in this tab.
-    try { verificationHandoff = JSON.parse(sessionStorage.getItem(VERIFY_KEY) || "null"); } catch {}
     const id = videoIdFromUrl();
-    const check = url.hash.match(/^#ylp-check=([\da-f-]{36})$/);
-    if (check && id) {
-      verificationHandoff = { id, key: check[1] };
-      try { sessionStorage.setItem(VERIFY_KEY, JSON.stringify(verificationHandoff)); } catch {}
-      url.hash = "";
-    } else if (!url.searchParams.has("ylp-native")) {
-      // Discard transient state written by older same-tab handoffs.
-      if (verificationHandoff && !verificationHandoff.key) clearVerificationHandoff();
-      return;
-    }
+    // Clean up markers left by previous versions' temporary check tabs.
+    try { sessionStorage.removeItem("ylp-verification-return"); } catch {}
+    if (/^#ylp-check=[\da-f-]{36}$/.test(url.hash)) url.hash = "";
+    else if (!url.searchParams.has("ylp-native")) return;
     if (id && url.searchParams.get("ylp-native") === id) nativeVideoId = id;
     url.searchParams.delete("ylp-native");
     history.replaceState(history.state, "", url.href);
   }
 
-  function clearVerificationHandoff() {
-    verificationHandoff = null;
-    try { sessionStorage.removeItem(VERIFY_KEY); } catch {}
-  }
-
   function extensionVideoId() {
     const id = videoIdFromUrl();
-    if (id && verificationHandoff) {
-      if (verificationHandoff.id === id) return null;
-      clearVerificationHandoff();
-    }
     if (nativeVideoId === id) return null;
     nativeVideoId = null;
     return id;
@@ -168,10 +148,6 @@
 
   function onAnyPlay(e) {
     const t = e.target;
-    if (verificationHandoff && verificationHandoff.id === videoIdFromUrl() && t instanceof HTMLMediaElement) {
-      t.muted = true;
-      return;
-    }
     if ((overlay || (settings.enabled && extensionVideoId())) && t instanceof HTMLVideoElement && !t.closest("#ylp-overlay") && !t.closest("ytd-video-preview")) {
       muteNative(t);
       t.pause();
@@ -405,13 +381,6 @@
     location.assign(url.href);
   }
 
-  function nativeCheckStatus(msg) {
-    if (location.pathname === "/signin" && verificationHandoff?.key === msg.key) return "challenge";
-    if (location.pathname !== "/watch") return "waiting";
-    if (!verificationHandoff || verificationHandoff.key !== msg.key || videoIdFromUrl() !== msg.id) return "left";
-    return watchVerificationStatus(msg.id);
-  }
-
   function watchVerificationStatus(id) {
     if (videoIdFromUrl() !== id) return "waiting";
     for (const frame of document.querySelectorAll('iframe[src*="/recaptcha/"]')) {
@@ -428,24 +397,19 @@
     document.documentElement.appendChild(node);
     try {
       node.dispatchEvent(new Event("ylp-read-page-session", { bubbles: true }));
-      if (node.hasAttribute("data-verification-required")) return "challenge";
+      if (node.hasAttribute("data-verification-required")) return "sign_in_required";
       return node.hasAttribute("data-playable") ? "ready" : "waiting";
     } finally { node.remove(); }
   }
 
-  function backgroundVerification(player, id, alreadyRetried, ref) {
+  function waitForWatchVerification(player, id, alreadyRetried, ref) {
     return new Promise(resolve => {
-      let port = null, reconnectAt = 0, delay = 2000, shown = "";
-      let showingWatchPrompt = false;
-      const observedChallenge = new Set();
-      const failures = {
-        closed: "The check tab closed.",
-        navigated: "The check tab left this video.",
-        context_unavailable: "The browser could not keep the check tab inactive in this profile.",
-        tab_unavailable: "The browser could not open the check tab.",
-        watch_changed: "The browser reported a different watch page.",
-        disconnected: "The background connection ended.",
-      };
+      let observedChallenge = false;
+      let shown = "";
+      const root = document.documentElement;
+      const waitMs = 30_000;
+      let deadline = Date.now() + waitMs;
+      root.classList.add("ylp-checking");
       function report(stage, text, action) {
         if (shown === stage) return;
         shown = stage;
@@ -457,63 +421,40 @@
       function finish(ready) {
         if (player.cancelCheck !== cancel) return;
         player.cancelCheck = null;
-        if (showingWatchPrompt) document.documentElement.classList.remove("ylp-show-verification");
+        root.classList.remove("ylp-checking", "ylp-show-verification");
         clearInterval(timer);
-        const previous = port;
-        port = null;
-        previous?.disconnect();
         resolve(ready);
       }
       const cancel = () => finish(false);
       player.cancelCheck = cancel;
-      function observe(status, view) {
+      function check() {
+        const status = watchVerificationStatus(id);
         if (status === "challenge") {
-          observedChallenge.add(view);
-          if (port) report("challenge", "YouTube is asking for verification. Playback will retry when it clears.",
-            button("Open YouTube check", () => send("show")));
-          else report("challenge", "YouTube is asking for verification in this tab. Playback will retry when it clears.",
-            button("View YouTube prompt", () => {
-              showingWatchPrompt = true;
-              document.documentElement.classList.add("ylp-show-verification");
-            }));
-        } else if (status === "ready" && (!alreadyRetried || observedChallenge.has(view))) {
+          observedChallenge = true;
+          deadline = Date.now() + waitMs;
+          root.classList.add("ylp-show-verification");
+          report("challenge", "Complete the YouTube prompt to resume playback.");
+          return;
+        }
+        if (status === "ready" && (!alreadyRetried || observedChallenge)) {
           report("confirmed", "YouTube reports the video is playable. Retrying…");
-          finish(true);
+          return finish(true);
+        }
+        if (Date.now() >= deadline) {
+          report("timed_out", "YouTube did not confirm playback within 30 seconds.");
+          return finish(false);
+        }
+        if (status === "sign_in_required") {
+          observedChallenge = true;
+          report("sign_in_required", "YouTube asks you to sign in.",
+            button("View YouTube sign-in", () => root.classList.add("ylp-show-verification")));
+        } else {
+          root.classList.remove("ylp-show-verification");
+          report("checking", alreadyRetried ? "YouTube declined the playback retry. Checking this tab for a prompt…" : "Checking playback in this tab…");
         }
       }
-      function disconnected(connection, reason) {
-        if (port !== connection || player.cancelCheck !== cancel) return;
-        port = null;
-        connection?.disconnect();
-        reconnectAt = Date.now() + delay;
-        delay = Math.min(delay * 2, 60000);
-        if (!Object.hasOwn(failures, reason)) reason = "disconnected";
-        report(reason, failures[reason] + " Checking this tab and reconnecting automatically.");
-      }
-      function send(action) {
-        try { port?.postMessage(action); }
-        catch { disconnected(port, "disconnected"); }
-      }
-      function connect() {
-        try {
-          const connection = browser.runtime.connect({ name: "yt-check:" + id });
-          port = connection;
-          connection.onDisconnect.addListener(() => disconnected(connection, "disconnected"));
-          connection.onMessage.addListener(status => {
-            if (port !== connection) return;
-            if (status?.failure) return disconnected(connection, status.failure);
-            observe(status, "background");
-          });
-          report("checking", alreadyRetried ? "Waiting for a new verification response from YouTube." : "Checking playback in the background…",
-            button("Open YouTube check", () => send("show")));
-        } catch { disconnected(port, "disconnected"); }
-      }
-      const timer = setInterval(() => {
-        if (port) return send("poll");
-        observe(watchVerificationStatus(id), "watch");
-        if (player.cancelCheck === cancel && !showingWatchPrompt && Date.now() >= reconnectAt) connect();
-      }, 1000);
-      connect();
+      const timer = setInterval(check, 1000);
+      check();
     });
   }
 
@@ -1511,10 +1452,10 @@
           if (videoIdFromUrl() !== id || player.mini) {
             return showError("YouTube requires verification.", String(error.message || error), ...buttons);
           }
-          const ready = await backgroundVerification(player, id, options.checkedNative, state.diagnosticId);
+          const ready = await waitForWatchVerification(player, id, options.checkedNative, state.diagnosticId);
           if (overlay !== player || currentId !== id || player.helperSession || player.checkGeneration !== generation) return;
           if (ready) return playViaHelper(id, position, { ...options, paused: wasPaused, checkedNative: true });
-          return showPlayerActions("The background check could not finish.", String(error.message || error), buttons);
+          return showPlayerActions("YouTube did not confirm playback within 30 seconds.", String(error.message || error), buttons);
         }
         if (offset && state?.code === "stream_forbidden") {
           buttons.push(button("Load from beginning", () => playViaHelper(id, position, { fromBeginning: true, paused: wasPaused })));
@@ -2090,10 +2031,6 @@
   const docEl = document.documentElement;
   docEl.dataset.ylpInstance = INSTANCE;
   document.querySelectorAll("#ylp-overlay").forEach((el) => el.remove());
-  browser.runtime.onMessage.addListener((msg, _sender, reply) => {
-    if (msg?.type !== "nativeCheckStatus" || docEl.dataset.ylpInstance !== INSTANCE) return;
-    reply(nativeCheckStatus(msg));
-  });
   let navTimer = null;
 
   function retireIfReplaced() {

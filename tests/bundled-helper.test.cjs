@@ -270,7 +270,7 @@ test('Grayjay and yt-dlp retry verification once after native playback, while or
       h = (tag, props, ...children) => ({ ...props, children, addEventListener() {}, remove() {} });
       setStatus = (...items) => errors.push(items);
       teardown = () => { overlay = currentId = null; };
-      backgroundVerification = check;
+      waitForWatchVerification = check;
       onNavigate = () => { const id = extensionVideoId(); if (id && id !== currentId) return setup(id); };
       consumePlayerSwitch();
       globalThis.app = { setup, extensionVideoId };
@@ -304,7 +304,7 @@ test('Grayjay and yt-dlp retry verification once after native playback, while or
       assert.equal(prepares[1].get('source') || 'yt-dlp', source);
       assert.notEqual(prepares[1].get('session'), prepares[0].get('session'));
       assert.equal(app.extensionVideoId(), 'sample12345', 'second refusal keeps the selected player');
-      assert.match(errors.at(-1)[0].children[0], /background check could not finish/);
+      assert.match(errors.at(-1)[0].children[0], /did not confirm playback within 30 seconds/);
       continue;
     }
     assert.equal(checks, 0);
@@ -326,64 +326,60 @@ test('Grayjay and yt-dlp retry verification once after native playback, while or
   }
 });
 
-test('a lost verification port reconnects and retries only after a new challenge clears', async () => {
-  const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
-  const checker = content.slice(content.indexOf('  function backgroundVerification('), content.indexOf('  const btnRetry'));
-  let now = 0, tick, receive, drop, connections = 0;
-  const stages = [];
-  const context = vm.createContext({
-    Date: { now: () => now }, setInterval: fn => { tick = fn; return 1; }, clearInterval() {},
-    helper: async path => stages.push(new URL(path, 'http://fixture').searchParams.get('stage')),
-    setStatus() {}, button() {}, h() {}, watchVerificationStatus: () => 'ready',
-    browser: { runtime: { connect() {
-      connections++;
-      return { onMessage: { addListener: fn => { receive = fn; } }, onDisconnect: { addListener: fn => { drop = fn; } },
-        disconnect() {}, postMessage() {} };
-    } } },
+for (const scheme of ['safari-web-extension', 'chrome-extension', 'moz-extension']) {
+  test(`${scheme} waits for verification in the requesting page and retries after the challenge clears`, async () => {
+    const content = readFileSync(join(__dirname, '../extension/content.js'), 'utf8');
+    const checker = content.slice(content.indexOf('  function waitForWatchVerification('), content.indexOf('  const btnRetry'));
+    let tick, now = 0, status = 'ready';
+    const classes = new Set();
+    const stages = [];
+    const context = vm.createContext({
+      browser: { runtime: { getURL: () => scheme + '://fixture/', connect: () => assert.fail('unexpected check port') },
+        tabs: { create: () => assert.fail('unexpected check tab') } },
+      Date: { now: () => now },
+      document: { documentElement: { classList: {
+        add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)),
+      } } },
+      setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+      helper: async path => stages.push(new URL(path, 'http://fixture').searchParams.get('stage')),
+      setStatus() {}, button() {}, h() {}, watchVerificationStatus(id) {
+        assert.equal(id, 'sample12345');
+        return status;
+      },
+    });
+    vm.runInContext(checker, context);
+    const player = {};
+    assert.equal(await context.waitForWatchVerification(player, 'sample12345', false, '123456789a'), true);
+    const next = context.waitForWatchVerification(player, 'sample12345', true, '123456789b');
+    tick();
+    assert.deepEqual(stages, ['confirmed', 'checking'], 'an unchanged ready state cannot trigger a second retry');
+    status = 'challenge';
+    tick();
+    assert.ok(classes.has('ylp-show-verification'));
+    now += 60_000;
+    tick();
+    status = 'ready';
+    tick();
+    assert.equal(await next, true);
+    assert.deepEqual(stages.slice(-2), ['challenge', 'confirmed']);
+    assert.equal(tick, null);
+    assert.equal(classes.size, 0);
+    for (status of ['ready', 'waiting', 'sign_in_required']) {
+      const stalled = context.waitForWatchVerification(player, 'sample12345', true, '123456789d');
+      assert.ok(!classes.has('ylp-show-verification'), 'only a visible CAPTCHA opens automatically');
+      now += 30_000;
+      tick();
+      assert.equal(await stalled, false);
+      assert.equal(stages.at(-1), 'timed_out');
+      assert.equal(tick, null);
+      assert.equal(classes.size, 0);
+    }
+    const cancelled = context.waitForWatchVerification(player, 'sample12345', true, '123456789c');
+    player.cancelCheck();
+    assert.equal(await cancelled, false);
+    assert.equal(tick, null);
   });
-  vm.runInContext(checker, context);
-  const result = context.backgroundVerification({}, 'sample12345', true, '123456789a');
-  drop();
-  tick();
-  assert.equal(connections, 1);
-  assert.ok(!stages.includes('confirmed'), 'previously playable watch page cannot confirm a new challenge');
-  now = 2000;
-  tick();
-  assert.equal(connections, 2);
-  receive('ready');
-  assert.ok(!stages.includes('confirmed'));
-  receive('challenge');
-  receive('ready');
-  assert.equal(await result, true);
-  assert.deepEqual(stages, ['checking', 'disconnected', 'checking', 'challenge', 'confirmed']);
-});
-
-test('a silent verification tab uses its owner’s window and Firefox container, and closes on disconnect', async () => {
-  for (const scheme of ['safari-web-extension', 'moz-extension']) {
-    let connect, disconnect, created;
-    const updates = [], removed = [];
-    const event = { addListener() {}, removeListener() {} };
-    const owner = { windowId: 7, incognito: true, cookieStoreId: 'firefox-private' };
-    const browser = {
-      runtime: { getURL: () => scheme + '://fixture/', onMessage: event, onConnect: { addListener: fn => { connect = fn; } } },
-      tabs: { onRemoved: event, onUpdated: event, get: async () => ({ ...owner, url: 'https://www.youtube.com/watch?v=sample12345' }),
-        create: async opts => { created = opts; return { ...owner, active: false, id: 9 }; },
-        update: async (id, opts) => { assert.equal(id, 9); updates.push(opts); },
-        remove: async id => { removed.push(id); } },
-    };
-    vm.runInContext(background, vm.createContext({ browser, crypto, URL }));
-    connect({ name: 'yt-check:sample12345', sender: { frameId: 0, tab: { ...owner, id: 4 }, url: 'https://www.youtube.com/' },
-      onMessage: event, onDisconnect: { addListener: fn => { disconnect = fn; } } });
-    await new Promise(setImmediate);
-    assert.equal(created.active, false);
-    assert.equal(created.windowId, owner.windowId);
-    assert.equal(created.cookieStoreId, scheme === 'moz-extension' ? owner.cookieStoreId : undefined);
-    assert.equal(updates[0].muted, true);
-    assert.match(updates[1].url, /^https:\/\/www\.youtube\.com\/watch\?v=sample12345#ylp-check=/);
-    disconnect();
-    assert.deepEqual(removed, [9]);
-  }
-});
+}
 
 test('Grayjay choice survives a fresh watch page and uses the requesting private store', async () => {
   const url = 'https://www.youtube.com/watch?v=sample12345';

@@ -179,17 +179,15 @@ After YouTube returns HTTP 429, the helper pauses new downloads across tabs for 
 When a signed-in background tab opens, the extension briefly waits for that tab’s
 sign-in cookies before starting its download. If the browser has not made them
 available yet, open the tab and choose **Retry**. If YouTube asks the helper
-to sign in or verify playback, the extension opens a muted, inactive YouTube
-tab in the same window and cookie store. The original watch page stays in place.
-If YouTube needs input, **Open YouTube check** shows that tab. When YouTube
-reports the requested video is playable, even before an ad finishes, the
-check tab closes and the original player automatically retries
-with fresh cookies at the original position. If the helper is challenged again,
-the selected player stays open and waits for a fresh sign-in or verification
-response followed by a playable response before retrying.
-If the browser drops the check connection, the extension monitors the watch
-page and reconnects automatically. A visible YouTube verification prompt
-requires user input. Playback retries when YouTube reports the video is playable.
+to verify playback, Safari, Chrome, and Firefox monitor the requesting watch
+page in place. If a CAPTCHA appears there, the extension reveals it for you to
+complete. A sign-in request offers **View YouTube sign-in**. Once
+YouTube reports the requested video is playable, the extension retries at the
+original position with fresh cookies from the same tab and Firefox container.
+If the helper is challenged again, the extension waits for a new verification
+response followed by a playable response before retrying. If the tab gives no new
+confirmation for 30 seconds, the player shows **Retry**. A visible CAPTCHA stays
+open while you complete it.
 
 ### Playback diagnostics
 

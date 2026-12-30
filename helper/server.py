@@ -507,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-YLP-Helper") is None:
             return self.reply({"error": "Extension request required"}, 403)
         if url.path == "/check-event":
-            match = re.fullmatch(r"ref=([0-9a-f]{10})&stage=(checking|challenge|confirmed|closed|navigated|context_unavailable|tab_unavailable|watch_changed|disconnected)", url.query)
+            match = re.fullmatch(r"ref=([0-9a-f]{10})&stage=(checking|sign_in_required|timed_out|challenge|confirmed|closed|navigated|context_unavailable|tab_unavailable|watch_changed|disconnected)", url.query)
             if not match:
                 return self.reply({"error": "Invalid check event"}, 400)
             record_event(self.server.log_dir, "verification_check", ref=match[1], stage=match[2])
